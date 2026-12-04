@@ -1,16 +1,39 @@
-import React, { useEffect, useRef, useState } from 'react';
-import CategoryBadge from './components/CategoryBadge.jsx';
+import React, { useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import CompareTable from './components/CompareTable.jsx';
+import HelpDialog from './components/HelpDialog.jsx';
+import PageHeader from './components/PageHeader.jsx';
+import LandingPage from './components/LandingPage.jsx';
+import ProfileMenu from './components/ProfileMenu.jsx';
+import PursuitCard from './components/PursuitCard.jsx';
+import MatchBadge from './components/MatchBadge.jsx';
+import OpportunityCard from './components/OpportunityCard.jsx';
+import OpportunityDetails from './components/OpportunityDetails.jsx';
+import ProfileForm from './components/ProfileForm.jsx';
+import { CreateProfileScreen, ProfilePickerScreen } from './components/ProfileScreens.jsx';
 import Toast from './components/Toast.jsx';
 import WelcomeGuide from './components/WelcomeGuide.jsx';
 import { useToast } from './components/useToast.js';
-import { PROFILE_OPTIONS, getRecommendations } from './recommendations.js';
+import { CATEGORIES, OPPORTUNITIES, findOpportunity } from './data/opportunities.js';
+import { buildChecklist, progressOf, unmetPrerequisite } from './lib/checklists.js';
+import { SORT_OPTIONS, filterOpportunities, sortOpportunities } from './lib/explore.js';
+import { useModalFocus } from './lib/useModalFocus.js';
+import { deadlineInfo, formatAmount } from './lib/format.js';
+import {
+  applicableFields,
+  cleanProfileName,
+  hasAnyAnswer,
+  optionLabel,
+  profileCompleteness,
+  profilesEqual,
+} from './lib/profile.js';
+import { formatPath, useHashRoute } from './lib/router.js';
+import { GUEST_ID, createStore } from './lib/storage.js';
+import { MATCH_STATUS, STATUS_ORDER, countByStatus, evaluateOpportunity, getRecommendations } from './recommendations.js';
+import { MAX_COMPARE, initialUserData, userDataReducer } from './state/appState.js';
 import {
   ArrowRightIcon,
-  BackIcon,
-  CheckCircleIcon,
   CheckIcon,
   ChecklistIcon,
-  ChevronDownIcon,
   CloseIcon,
   CompareIcon,
   ExploreIcon,
@@ -18,33 +41,24 @@ import {
   PlusIcon,
   RadarIcon,
   SearchIcon,
-  UserIcon,
 } from './components/icons.jsx';
 
 const TABS = [
   { id: 'explore', label: 'Explore', shortLabel: 'Explore', Icon: ExploreIcon },
   { id: 'radar', label: 'My Radar', shortLabel: 'My Radar', Icon: RadarIcon },
   { id: 'compare', label: 'Compare & Plan', shortLabel: 'Compare', Icon: CompareIcon },
-  { id: 'active', label: 'Active Pursuits', shortLabel: 'Pursuits', Icon: ChecklistIcon },
+  { id: 'tracking', label: 'Tracking', shortLabel: 'Tracking', Icon: ChecklistIcon },
 ];
 const TAB_LABELS = Object.fromEntries(TABS.map((t) => [t.id, t.label]));
-const MAX_TAB_HISTORY = 20;
 const GUIDE_DISMISSED_KEY = 'moneyradar.guideDismissed';
-const DEFAULT_PURSUIT_STEPS = ['Check eligibility', 'Gather documents', 'Submit application'];
-const PROFILE_FIELDS = [
-  { key: 'employment', label: 'Employment' },
-  { key: 'education', label: 'Education' },
-  { key: 'income', label: 'Income' },
-  { key: 'location', label: 'Location' },
-  { key: 'experience', label: 'Experience' },
-  { key: 'goal', label: 'Goal' },
-];
-const EXPLORE_CATEGORIES = [
-  { id: 'ALL', label: 'All' },
-  { id: 'EDUCATION', label: 'Education' },
-  { id: 'EMPLOYMENT', label: 'Employment' },
-  { id: 'OTHER', label: 'Other' },
-];
+const store = createStore();
+const formatUpdated = (iso) => {
+  const date = iso ? new Date(iso) : null;
+  return date && !Number.isNaN(date.getTime())
+    ? date.toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' })
+    : null;
+};
+const EXPLORE_CATEGORIES = [{ id: 'ALL', label: 'All', description: 'Every opportunity in Money Radar.' }, ...CATEGORIES];
 
 function readGuideDismissed() {
   try {
@@ -55,200 +69,106 @@ function readGuideDismissed() {
 }
 
 export default function App() {
-  const [currentView, setCurrentView] = useState('landing'); // 'landing', 'signin', 'signup', 'dashboard'
-  const [activeTab, setActiveTab] = useState('explore'); // 'explore', 'radar', 'compare', 'active'
-  const [tabHistory, setTabHistory] = useState([]); // previously visited tabs, for the in-app Back button
-  const [selectedOpportunity, setSelectedOpportunity] = useState(null); // Modal state for view details
+  const { route, navigate } = useHashRoute();
+  const [sessionId, setSessionId] = useState(() => store.getSession()); // local profile id, GUEST_ID, or null
+  const [profiles, setProfiles] = useState(() => store.listProfiles());
+  const [userData, dispatch] = useReducer(userDataReducer, sessionId, (id) => (id ? store.loadUserData(id) : initialUserData()));
+  const pendingPathRef = useRef(null); // deep link to open after choosing a profile
   const [showGuide, setShowGuide] = useState(() => !readGuideDismissed());
   const [exploreSearch, setExploreSearch] = useState('');
   const [exploreCategory, setExploreCategory] = useState('ALL');
+  const [exploreSort, setExploreSort] = useState('relevance');
+  const [exploreSavedOnly, setExploreSavedOnly] = useState(false);
+  const [exploreHideMismatches, setExploreHideMismatches] = useState(false);
   const exploreSearchRef = useRef(null);
   const { toast, showToast, dismissToast } = useToast();
   const modalCloseRef = useRef(null);
-  const modalReturnFocusRef = useRef(null);
-
-  const [profile, setProfile] = useState({
-    employment: 'Part-time',
-    education: 'College student',
-    income: 'Under $30,000',
-    location: 'Texas',
-    experience: 'Entry-level',
-    goal: 'Tuition support',
-  });
+  const detailsOpenedInAppRef = useRef(false);
+  const profileEditorRef = useRef(null);
+  const detailsDialogRef = useRef(null);
+  const userDataRef = useRef(null); // latest data for delayed toast actions (Undo)
+  const [helpTopic, setHelpTopic] = useState(null); // open Help dialog topic, or null
   const [isEditingProfile, setIsEditingProfile] = useState(false);
-  const [profileDraft, setProfileDraft] = useState(profile); // questionnaire edits, applied on Save
+  const [profileDraft, setProfileDraft] = useState(userData.profile); // questionnaire edits, applied on Save
 
-  const [activePursuits, setActivePursuits] = useState([
-    {
-      id: '1',
-      title: 'Education Grant',
-      category: 'EDUCATION',
-      steps: [
-        { id: 's1', label: 'Check eligibility', checked: true },
-        { id: 's2', label: 'Gather documents', checked: false },
-        { id: 's3', label: 'Submit application', checked: false },
-      ],
-      expanded: true,
-    },
-    {
-      id: '2',
-      title: 'Employment Benefit',
-      category: 'EMPLOYMENT',
-      steps: [
-        { id: 's1', label: 'Verify employer status', checked: true },
-        { id: 's2', label: 'Submit application', checked: true },
-        { id: 's3', label: 'Receive confirmation', checked: false },
-      ],
-      expanded: false,
-    },
-    {
-      id: '3',
-      title: 'Financial Support',
-      category: 'OTHER',
-      steps: [
-        { id: 's1', label: 'Check eligibility', checked: false },
-        { id: 's2', label: 'Upload tax forms', checked: false },
-        { id: 's3', label: 'Final review', checked: false },
-      ],
-      expanded: false,
-    },
-  ]);
+  const { profile, savedIds: queueIds, compareIds, pursuits: activePursuits } = userData;
+  const isGuest = sessionId === GUEST_ID;
+  const currentProfileName = isGuest ? 'Guest' : (profiles.find((p) => p.id === sessionId)?.name ?? '');
+  const activeTab = route.name === 'app' ? route.tab : 'explore';
+  const selectedOpportunity = route.name === 'app' && route.itemId ? findOpportunity(route.itemId) : null;
+  const opportunitiesList = OPPORTUNITIES;
+  const profileStarted = hasAnyAnswer(profile);
+  const completeness = profileCompleteness(profile);
+  const storagePersistent = store.isPersistent(); // false once a write fails; re-read every render
 
-  const opportunitiesList = [
-    {
-      id: 'ed-grant',
-      title: 'Education Grant',
-      category: 'EDUCATION',
-      value: 'Up to $1,000',
-      deadline: '30 Nov 2026',
-      description: 'Example support for course fees and study materials. Review the provider’s full terms.',
-      eligibility: ['Enrolled in an eligible course', 'Income information required', 'Proof of enrolment required'],
-      status: 'In comparison',
-    },
-    {
-      id: 'texas-grant',
-      title: 'Toward Excellence, Access & Success (TEXAS) Grant Program',
-      category: 'EDUCATION',
-      value: 'Up to $5,429 per semester or over $16,000 across an academic year depending on state allocations',
-      deadline: 'January 15 2027',
-      description: 'State-funded, need-based financial aid program established by the Texas Legislature to help eligible students with financial need attend public universities and health-related institutions in Texas.',
-      eligibility: ['Enrolled in 3/4 time', 'Income information required', 'Proof of enrollment in first undergraduate degree required'],
-      status: 'Saved for later',
-    },
-    {
-      id: 'esa-foundation',
-      title: 'Epsilon Sigma Alpha Foundation',
-      category: 'EDUCATION',
-      value: 'Ranging from $1,000 to $25,000',
-      deadline: 'January 15 2027',
-      description: 'You do not need to be an ESA member to apply but there is a $5.00 processsing fee. ESA offers over 150 college scholarships annually',
-      eligibility: ['About to or already enrolled in College or University', 'U.S. residency required'],
-      status: 'Saved for later',
-    },
-    {
-      id: 'phcc-scholarship',
-      title: 'PHCC Educational Foundation Scholarship Program',
-      category: 'EDUCATION',
-      value: 'Ranging from $1,500 to $10,000',
-      deadline: 'May 1 2027',
-      description: 'National Association of Plumbing-Heating-Cooling Contractors Educational Foundation Scholarship provides financial support to U.S. and Canadian students pursuing careers in the plumbing, heating, and cooling (P-H-C) industry.',
-      eligibility: ['Enrolled in University, College, or Trade School'],
-      status: 'Saved for later',
-    },
-    {
-      id: 'emp-benefit',
-      title: 'Employment Benefit',
-      category: 'EMPLOYMENT',
-      value: 'Up to $500',
-      deadline: '15 Dec 2026',
-      description: 'Work-related training costs and professional certification subsidies.',
-      eligibility: ['Part-time or full-time employment status', 'Employer approval letter'],
-      status: 'In comparison',
-    },
-    {
-      id: 'federal-work-study',
-      title: 'Federal Work-Study (FWS) program',
-      category: 'EMPLOYMENT',
-      value: 'Depends on FAFSA application',
-      deadline: 'June 30 2027',
-      description: 'Part-time jobs tailored to a students class schedule, with earnings that can be structured around financial need.',
-      eligibility: ['FAFSA application', 'Enrolled in University, College, or Trade School'],
-      status: 'Saved for later',
-    },
-    {
-      id: 'workforce-pell',
-      title: 'Workforce Pell Grant Program',
-      category: 'EMPLOYMENT',
-      value: 'Up to $7,395 anually',
-      deadline: 'June 30 2027',
-      description: 'Covers short-term undergraduate and technical programs lasting 8 to 15 weeks. Applications are submitted through FAFSA.',
-      eligibility: ['U.S. residency required'],
-      status: 'Saved for later',
-    },
-    {
-      id: 'amazon-career-choice',
-      title: 'Amazon Career Choice',
-      category: 'EMPLOYMENT',
-      value: 'Up to $5,250',
-      deadline: '15 Dec 2026',
-      description: 'A prepaid tuition program designed for hourly front-line operations employees.',
-      eligibility: ['Part-time or full-time employment status', 'Employer approval letter'],
-      status: 'Saved for later',
-    },
-    {
-      id: 'fin-support',
-      title: 'Financial Support',
-      category: 'OTHER',
-      value: 'Up to $750',
-      deadline: '31 Dec 2026',
-      description: 'Direct state tax return support for residents meeting income criteria.',
-      eligibility: ['Resident in Texas', 'Income under $30,000'],
-      status: 'Saved for later',
-    },
-    {
-      id: 'frost-bank',
-      title: 'Frost Bank Program',
-      category: 'OTHER',
-      value: '$8000 interest free loan',
-      deadline: 'Until funds are exhausted',
-      description: 'Ernest A. Mantzel Foundation is offering an interest free loan to undergraduates and graduates enrolled full-time at any Texas College or University',
-      eligibility: ['Resident in Texas', 'Enrolled in University or College'],
-      status: 'Saved for later',
-    },
-    {
-      id: 'utd-tuition-waiver',
-      title: 'UTD tuition waivers and exemptions',
-      category: 'OTHER',
-      value: 'Up to $750',
-      deadline: 'Tied to admission',
-      description: 'Offered for graduate students to reduce or eliminate non-resident tuition differences or cover specific program costs. Automatically considered if you are hired as a TA/RA.',
-      eligibility: ['Elligible non-resident', 'Enrolled in UTD'],
-      status: 'Saved for later',
-    },
-    {
-      id: 'student-loan-interest',
-      title: 'Federal tax return student loan interest deduction',
-      category: 'OTHER',
-      value: 'Up to $2500 annually',
-      deadline: '15 April 2027',
-      description: 'You can deduct up to $2,500 of qualified student loan interest per year as an adjustment to your income on your federal tax return. You do not need to itemize your deductions to claim this benefit.',
-      eligibility: ['Enrolled in University or College'],
-      status: 'Saved for later',
-    },
-  ];
+  useEffect(() => {
+    userDataRef.current = userData;
+  });
 
-  // Explore: search (title + description, case-insensitive) combined with the category filter.
-  const searchTerm = exploreSearch.trim().toLowerCase();
-  const filteredOpportunities = opportunitiesList.filter(
-    (o) =>
-      (exploreCategory === 'ALL' || o.category === exploreCategory) &&
-      (!searchTerm || o.title.toLowerCase().includes(searchTerm) || o.description.toLowerCase().includes(searchTerm))
-  );
-  const hasExploreFilters = searchTerm !== '' || exploreCategory !== 'ALL';
-  const resetExploreFilters = () => {
+  // Persist the active profile's data whenever it changes.
+  useEffect(() => {
+    if (!sessionId) return;
+    store.saveUserData(sessionId, userData);
+  }, [sessionId, userData]);
+
+  // Route guards: unknown URLs, app pages without a profile, stale item links.
+  useEffect(() => {
+    if (route.name === 'unknown') {
+      navigate(sessionId ? '/explore' : '/', { replace: true });
+    } else if (route.name === 'app' && !sessionId) {
+      pendingPathRef.current = formatPath(route);
+      navigate('/', { replace: true });
+    } else if (route.name === 'landing' && sessionId) {
+      navigate('/explore', { replace: true });
+    } else if (route.name === 'app' && route.itemId && !findOpportunity(route.itemId)) {
+      navigate(`/${route.tab}`, { replace: true });
+    }
+    if (!(route.name === 'app' && route.itemId)) detailsOpenedInAppRef.current = false;
+  }, [route, sessionId, navigate]);
+
+  // New page: start at the top (opening or closing details keeps the position).
+  useEffect(() => {
+    window.scrollTo({ top: 0 });
+  }, [activeTab, route.name]);
+
+  // Bring the profile editor into view and move focus to it when it opens.
+  useEffect(() => {
+    if (!isEditingProfile) return;
+    profileEditorRef.current?.scrollIntoView({ block: 'start' });
+    profileEditorRef.current?.focus({ preventScroll: true });
+  }, [isEditingProfile]);
+
+  function resetExploreFilters() {
     setExploreSearch('');
     setExploreCategory('ALL');
-  };
+    setExploreSort('relevance');
+    setExploreSavedOnly(false);
+    setExploreHideMismatches(false);
+  }
+
+  // One matching function feeds Explore, My Radar, Compare and the details view.
+  const matchById = useMemo(
+    () => Object.fromEntries(OPPORTUNITIES.map((o) => [o.id, evaluateOpportunity(profile, o)])),
+    [profile]
+  );
+  const recommendations = getRecommendations(profile, opportunitiesList);
+  const statusCounts = countByStatus(profile, opportunitiesList);
+  // Explore (B03): search + category + saved-only + hide-mismatches, then sort.
+  const searchTerm = exploreSearch.trim().toLowerCase();
+  const filteredOpportunities = sortOpportunities(
+    filterOpportunities(opportunitiesList, {
+      search: exploreSearch,
+      category: exploreCategory,
+      savedOnly: exploreSavedOnly,
+      savedIds: queueIds,
+      hideMismatches: exploreHideMismatches && profileStarted,
+      matchById,
+    }),
+    exploreSort,
+    { matchById }
+  );
+  const hasExploreFilters =
+    searchTerm !== '' || exploreCategory !== 'ALL' || exploreSavedOnly || (exploreHideMismatches && profileStarted);
   // "See all / Browse Explore" links from other tabs promise the full list, so clear any leftover filters.
   const browseAllInExplore = () => {
     resetExploreFilters();
@@ -258,66 +178,103 @@ export default function App() {
     setExploreSearch('');
     exploreSearchRef.current?.focus();
   };
-  const exploreCategoryLabel = EXPLORE_CATEGORIES.find((c) => c.id === exploreCategory)?.label;
+  const exploreCategoryInfo = EXPLORE_CATEGORIES.find((c) => c.id === exploreCategory);
 
-  // My Radar matches, recalculated whenever the saved profile changes.
-  const recommendations = getRecommendations(profile, opportunitiesList);
-  const matchSummary = (count) =>
-    count === 0 ? 'No opportunities match these answers yet.' : `${count} ${count === 1 ? 'opportunity' : 'opportunities'} may fit your answers.`;
-
-  const toggleStep = (pursuitId, stepId) => {
-    setActivePursuits((prev) =>
-      prev.map((p) => {
-        if (p.id !== pursuitId) return p;
-        const updatedSteps = p.steps.map((s) => (s.id === stepId ? { ...s, checked: !s.checked } : s));
-        return { ...p, steps: updatedSteps };
-      })
-    );
+  const matchSummary = (answers) => {
+    if (!hasAnyAnswer(answers)) return 'Answer at least one question to see matches.';
+    const c = countByStatus(answers, OPPORTUNITIES);
+    return `${c['profile-match']} profile ${c['profile-match'] === 1 ? 'match' : 'matches'}, ${c.possible} possible, ${c.mismatch} not matching your known answers.`;
   };
 
-  const toggleExpand = (pursuitId) => {
-    setActivePursuits((prev) =>
-      prev.map((p) => (p.id === pursuitId ? { ...p, expanded: !p.expanded } : p))
-    );
-  };
-
-  // --- NAVIGATION, FEEDBACK & GUIDANCE ---
-  const [queueIds, setQueueIds] = useState(() =>
-    opportunitiesList.filter((o) => o.status === 'In comparison').map((o) => o.id)
-  );
-  const [compareIds, setCompareIds] = useState(() =>
-    opportunitiesList.filter((o) => o.status === 'In comparison').map((o) => o.id)
-  );
-
-  const queuedOpportunities = opportunitiesList.filter((o) => queueIds.includes(o.id));
-  const comparedOpportunities = opportunitiesList.filter((o) => compareIds.includes(o.id));
-
+  const queuedOpportunities = queueIds.map(findOpportunity).filter(Boolean);
+  const comparedOpportunities = compareIds.map(findOpportunity).filter(Boolean);
   const inProgressPursuits = activePursuits.filter((p) => !p.steps.every((s) => s.checked));
   const completedPursuits = activePursuits.filter((p) => p.steps.every((s) => s.checked));
 
-  const navigateTo = (tab) => {
-    if (tab === activeTab) return;
-    setTabHistory((prev) => [...prev, activeTab].slice(-MAX_TAB_HISTORY));
-    setActiveTab(tab);
-    window.scrollTo({ top: 0 });
+  // --- NAVIGATION ---
+  // Leaving the details view for another tab replaces its history entry, so
+  // browser Back does not reopen a dialog the user already acted on.
+  function navigateTo(tab) {
+    if (route.name === 'app' && tab === activeTab && !route.itemId) return;
+    navigate(`/${tab}`, { replace: Boolean(route.itemId) });
+  }
+
+  const openDetails = (item) => {
+    detailsOpenedInAppRef.current = true;
+    navigate(`/${activeTab}/${item.id}`);
   };
 
-  const goBack = () => {
-    if (tabHistory.length === 0) return;
-    setActiveTab(tabHistory[tabHistory.length - 1]);
-    setTabHistory((prev) => prev.slice(0, -1));
-    window.scrollTo({ top: 0 });
+  const closeDetails = () => {
+    if (detailsOpenedInAppRef.current) {
+      detailsOpenedInAppRef.current = false;
+      window.history.back();
+    } else {
+      navigate(`/${activeTab}`, { replace: true });
+    }
+  };
+
+  // --- LOCAL DEMO PROFILES ---
+  const startSession = (id, data, destination, message) => {
+    store.setSession(id);
+    setSessionId(id);
+    dispatch({ type: 'load', data });
+    setProfiles(store.listProfiles());
+    setIsEditingProfile(false);
+    resetExploreFilters();
+    navigate(pendingPathRef.current ?? destination, { replace: true });
+    pendingPathRef.current = null;
+    if (message) showToast(message);
+  };
+
+  const handleCreateProfile = ({ name, profile: answers, keepGuestProgress }) => {
+    const created = store.createProfile(cleanProfileName(name));
+    const base = keepGuestProgress ? store.loadUserData(GUEST_ID) : initialUserData();
+    const data = hasAnyAnswer(answers) ? { ...base, profile: answers, profileUpdatedAt: new Date().toISOString() } : base;
+    if (isGuest) store.clearUserData(GUEST_ID);
+    store.saveUserData(created.id, data);
+    startSession(
+      created.id,
+      data,
+      '/radar',
+      hasAnyAnswer(data.profile)
+        ? `Profile created for ${created.name}. ${matchSummary(data.profile)}`
+        : `Profile created for ${created.name}. Answer a few questions to see personalized matches.`
+    );
+  };
+
+  const openProfile = (id) => {
+    const name = store.listProfiles().find((p) => p.id === id)?.name;
+    startSession(id, store.loadUserData(id), '/explore', name ? `Welcome back, ${name}.` : null);
+  };
+
+  const startGuest = () => {
+    startSession(GUEST_ID, store.loadUserData(GUEST_ID), '/explore', 'You are browsing as a guest. Create a profile any time to keep your progress.');
+  };
+
+  const deleteProfile = (id) => {
+    store.deleteProfile(id);
+    setProfiles(store.listProfiles());
+    showToast('Profile deleted from this browser.', 'info');
   };
 
   const signOut = () => {
-    setSelectedOpportunity(null);
+    if (isGuest) {
+      const hasProgress = queueIds.length > 0 || activePursuits.length > 0 || hasAnyAnswer(profile);
+      if (hasProgress && !window.confirm('Exit guest mode? Your guest answers, saved items and progress will be cleared from this browser.')) {
+        return;
+      }
+      store.clearUserData(GUEST_ID);
+    }
+    store.setSession(null);
+    setSessionId(null);
+    dispatch({ type: 'load', data: initialUserData() });
     setIsEditingProfile(false);
-    setTabHistory([]);
     resetExploreFilters();
-    setActiveTab('explore');
-    setCurrentView('landing');
+    pendingPathRef.current = null;
+    navigate('/', { replace: true });
   };
 
+  // --- FEEDBACK & GUIDANCE ---
   const dismissGuide = () => {
     setShowGuide(false);
     try {
@@ -327,79 +284,159 @@ export default function App() {
     }
   };
 
-  const saveToQueue = (item) => {
-    setSelectedOpportunity(null);
-    if (queueIds.includes(item.id)) {
-      showToast(`${item.title} is already in your saved queue.`, 'info');
-    } else {
-      setQueueIds((prev) => [...prev, item.id]);
-      showToast(`Saved ${item.title} to your queue.`);
+  // --- SAVED, COMPARISON AND TRACKING (B04) ---
+  // These actions never navigate away. A toast confirms each change and offers
+  // Undo that restores the previous order and comparison state.
+  const saveItem = (item) => {
+    if (queueIds.includes(item.id)) return;
+    dispatch({ type: 'saved/add', id: item.id });
+    showToast(`Saved ${item.title}.`, 'success', [
+      { label: 'Undo', onClick: () => dispatch({ type: 'saved/remove', id: item.id }) },
+      { label: 'View saved', onClick: () => navigate('/compare') },
+    ]);
+  };
+
+  const removeSaved = (item) => {
+    const savedIndex = queueIds.indexOf(item.id);
+    if (savedIndex < 0) return;
+    const compareIndex = compareIds.indexOf(item.id);
+    dispatch({ type: 'saved/remove', id: item.id });
+    showToast(`Removed ${item.title} from Saved${compareIndex >= 0 ? ' and from your comparison' : ''}.`, 'info', [
+      { label: 'Undo', onClick: () => dispatch({ type: 'saved/restore', id: item.id, savedIndex, compareIndex }) },
+    ]);
+  };
+
+  const toggleSave = (item) => (queueIds.includes(item.id) ? removeSaved(item) : saveItem(item));
+
+  const selectForComparison = (item) => {
+    if (compareIds.includes(item.id)) return;
+    if (compareIds.length >= MAX_COMPARE) {
+      showToast(
+        `You can compare up to ${MAX_COMPARE} opportunities at a time, and ${MAX_COMPARE} are selected. Remove one, or use “Replace with…” in Compare & Plan.`,
+        'info',
+        activeTab === 'compare' && !route.itemId ? [] : [{ label: 'Open Compare & Plan', onClick: () => navigate('/compare') }]
+      );
+      return;
     }
-    navigateTo('compare');
-  };
-
-  const removeFromQueue = (item) => {
-    setQueueIds((prev) => prev.filter((id) => id !== item.id));
-    setCompareIds((prev) => prev.filter((id) => id !== item.id));
-    showToast(`Removed ${item.title} from your saved queue.`);
-  };
-
-  const addToComparison = (item) => {
-    setSelectedOpportunity(null);
-    if (!queueIds.includes(item.id)) {
-      setQueueIds((prev) => [...prev, item.id]);
-    }
-    if (compareIds.includes(item.id)) {
-      showToast(`${item.title} is already in your comparison.`, 'info');
-    } else {
-      setCompareIds((prev) => [...prev, item.id]);
-      showToast(`Added ${item.title} to your comparison.`);
-    }
-    navigateTo('compare');
-  };
-
-  const removeFromComparison = (item) => {
-    setCompareIds((prev) => prev.filter((id) => id !== item.id));
-    showToast(`Removed ${item.title} from your comparison.`);
-  };
-
-  const pursueOpportunity = (item) => {
-    const existing = activePursuits.find((p) => p.title === item.title);
-    if (existing) {
-      setActivePursuits((prev) => prev.map((p) => (p.id === existing.id ? { ...p, expanded: true } : p)));
-      showToast(`${item.title} is already in Active Pursuits. Its checklist is open below.`, 'info');
-    } else {
-      setActivePursuits((prev) => [
-        ...prev,
-        {
-          id: item.id,
-          title: item.title,
-          category: item.category,
-          steps: DEFAULT_PURSUIT_STEPS.map((label, i) => ({ id: `s${i + 1}`, label, checked: false })),
-          expanded: true,
+    const wasSaved = queueIds.includes(item.id);
+    dispatch({ type: 'compare/add', id: item.id });
+    showToast(`Selected ${item.title} for comparison${wasSaved ? '' : ' and saved it'}.`, 'success', [
+      {
+        label: 'Undo',
+        onClick: () => {
+          dispatch({ type: 'compare/remove', id: item.id });
+          if (!wasSaved) dispatch({ type: 'saved/remove', id: item.id });
         },
-      ]);
-      showToast(`Added ${item.title} to Active Pursuits.`);
-    }
-    navigateTo('active');
+      },
+      { label: 'View comparison', onClick: () => navigate('/compare') },
+    ]);
   };
+
+  const deselectComparison = (item) => {
+    const compareIndex = compareIds.indexOf(item.id);
+    if (compareIndex < 0) return;
+    dispatch({ type: 'compare/remove', id: item.id });
+    showToast(`Removed ${item.title} from your comparison. It is still saved.`, 'info', [
+      { label: 'Undo', onClick: () => dispatch({ type: 'saved/restore', id: item.id, savedIndex: 0, compareIndex }) },
+    ]);
+  };
+
+  // Swap one compared opportunity for another in the same column (C02).
+  const replaceInComparison = (oldItem, newId) => {
+    const newItem = findOpportunity(newId);
+    if (!newItem || compareIds.includes(newId)) return;
+    const wasSaved = queueIds.includes(newId);
+    dispatch({ type: 'compare/replace', oldId: oldItem.id, newId });
+    showToast(`Replaced ${oldItem.title} with ${newItem.title}. ${oldItem.title} is still saved.`, 'success', [
+      {
+        label: 'Undo',
+        onClick: () => {
+          dispatch({ type: 'compare/replace', oldId: newId, newId: oldItem.id });
+          if (!wasSaved) dispatch({ type: 'saved/remove', id: newId });
+        },
+      },
+    ]);
+  };
+
+  const addToComparisonById = (id) => {
+    const item = findOpportunity(id);
+    if (item) selectForComparison(item);
+  };
+
+  const toggleCompare = (item) => (compareIds.includes(item.id) ? deselectComparison(item) : selectForComparison(item));
+
+  // --- TRACKING (D01) ---
+  // New checklists come from lib/checklists.js and start with nothing checked.
+  const trackOpportunity = (item) => {
+    if (activePursuits.some((p) => p.id === item.id)) {
+      dispatch({ type: 'pursuit/start', opportunity: item }); // expands the existing checklist
+      navigateTo('tracking');
+      return;
+    }
+    dispatch({ type: 'pursuit/start', opportunity: item, checklist: buildChecklist(item) });
+    showToast(`Now tracking ${item.title}. Its planning checklist is in Tracking.`, 'success', [
+      {
+        label: 'Undo',
+        onClick: () => {
+          const current = userDataRef.current.pursuits.find((p) => p.id === item.id);
+          if (current?.steps.some((st) => st.checked)) {
+            showToast(
+              `Undo is no longer available because you already checked a step for ${item.title}. Use “Stop tracking” in Tracking if you no longer need this checklist.`,
+              'info',
+              [{ label: 'Open Tracking', onClick: () => navigate('/tracking') }]
+            );
+            return;
+          }
+          dispatch({ type: 'pursuit/stop', id: item.id, onlyIfUntouched: true });
+          showToast(`Stopped tracking ${item.title}.`, 'info');
+        },
+      },
+      { label: 'Open Tracking', onClick: () => navigate('/tracking') },
+    ]);
+  };
+
+  // Stop tracking removes only the checklist. Undo restores it with its progress.
+  const stopTracking = (pursuit) => {
+    const index = activePursuits.findIndex((p) => p.id === pursuit.id);
+    dispatch({ type: 'pursuit/stop', id: pursuit.id });
+    showToast(`Stopped tracking ${pursuit.title}. Saved items and comparisons were not changed.`, 'info', [
+      { label: 'Undo', onClick: () => dispatch({ type: 'pursuit/restore', pursuit, index }) },
+    ]);
+  };
+
+  const toggleExpand = (pursuitId) => dispatch({ type: 'pursuit/toggleExpand', pursuitId });
 
   const handleStepToggle = (pursuit, step) => {
-    toggleStep(pursuit.id, step.id);
-    const doneCount = pursuit.steps.filter((s) => (s.id === step.id ? !s.checked : s.checked)).length;
-    const total = pursuit.steps.length;
-    if (!step.checked && doneCount === total) {
-      showToast(`Completed ${pursuit.title}! Moved to Completed below.`);
+    dispatch({ type: 'pursuit/toggleStep', pursuitId: pursuit.id, stepId: step.id });
+    const steps = pursuit.steps.map((s) => (s.id === step.id ? { ...s, checked: !s.checked } : s));
+    const { done, total, complete } = progressOf({ steps });
+    if (!step.checked && complete) {
+      showToast(
+        `Planning checklist complete for ${pursuit.title}. This records your planning only; it does not mean you applied, were approved, or received money.`
+      );
     } else if (!step.checked) {
-      showToast(`Marked "${step.label}" as done. ${doneCount} of ${total} steps complete.`);
+      const before = unmetPrerequisite(steps, step.id);
+      if (before) {
+        showToast(`Marked “${step.label.replace(/\.$/, '')}” as done. Heads-up: “${before.label.replace(/\.$/, '')}” usually comes first and is not checked yet.`, 'info');
+      } else {
+        showToast(`Marked “${step.label.replace(/\.$/, '')}” as done. ${done} of ${total} steps complete.`);
+      }
     } else {
-      showToast(`Marked "${step.label}" as not done. ${doneCount} of ${total} steps complete.`, 'info');
+      showToast(`Marked “${step.label.replace(/\.$/, '')}” as not done. ${done} of ${total} steps complete.`, 'info');
     }
   };
 
+  const trackingLabelFor = (id) => {
+    const pursuit = activePursuits.find((p) => p.id === id);
+    if (!pursuit) return null;
+    return progressOf(pursuit).complete ? 'Checklist complete' : 'Tracking';
+  };
+
+  // --- PROFILE QUESTIONNAIRE ---
   const openProfileEditor = () => {
     setProfileDraft(profile);
     setIsEditingProfile(true);
+    if (activeTab !== 'radar' || route.itemId) navigateTo('radar');
   };
 
   const cancelProfileEdit = () => {
@@ -408,311 +445,60 @@ export default function App() {
   };
 
   const saveProfile = () => {
-    const changed = Object.keys(profile).some((key) => profile[key] !== profileDraft[key]);
     setIsEditingProfile(false);
-    if (changed) {
-      setProfile(profileDraft);
-      showToast(`Profile saved. ${matchSummary(getRecommendations(profileDraft, opportunitiesList).length)}`);
-    } else {
-      showToast('No changes to save. Your profile is unchanged.', 'info');
+    if (profilesEqual(profile, profileDraft)) {
+      showToast('No changes to save. Your answers are unchanged.', 'info');
+      return;
     }
+    dispatch({ type: 'profile/save', profile: profileDraft, at: new Date().toISOString() });
+    showToast(`Profile saved. Matches updated: ${matchSummary(profileDraft)}`);
   };
 
-  // Details modal: focus the close button on open, close on Escape, and return
-  // focus to the element that opened it.
-  useEffect(() => {
-    if (!selectedOpportunity) return undefined;
-    modalReturnFocusRef.current = document.activeElement;
-    modalCloseRef.current?.focus();
-    const onKeyDown = (e) => {
-      if (e.key === 'Escape') setSelectedOpportunity(null);
-    };
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('keydown', onKeyDown);
-      document.body.style.overflow = previousOverflow;
-      modalReturnFocusRef.current?.focus?.();
-    };
-  }, [selectedOpportunity]);
-
-  const renderPursuitCard = (pursuit) => {
-    const completedCount = pursuit.steps.filter((s) => s.checked).length;
-    const progressPercent = (completedCount / pursuit.steps.length) * 100;
-    const nextStep = pursuit.steps.find((s) => !s.checked);
-    const isComplete = completedCount === pursuit.steps.length;
-    const statusLabel = isComplete ? 'Complete' : completedCount === 0 ? 'Not started' : 'In progress';
-    const panelId = `pursuit-steps-${pursuit.id}`;
-
-    return (
-      <div
-        key={pursuit.id}
-        className={`bg-white p-6 rounded-2xl border shadow-sm space-y-4 ${pursuit.expanded ? 'border-[#4b583f]/40' : 'border-stone-200'}`}
-      >
-        <button
-          type="button"
-          onClick={() => toggleExpand(pursuit.id)}
-          aria-expanded={pursuit.expanded}
-          aria-controls={panelId}
-          className="group w-full flex flex-col sm:flex-row sm:justify-between sm:items-center gap-3 text-left -mx-2 px-2 py-1 rounded-xl hover:bg-stone-50"
-        >
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <CategoryBadge category={pursuit.category} />
-              <span
-                className={`inline-flex items-center gap-1 text-xs font-semibold px-2 py-0.5 rounded-full border ${isComplete ? 'bg-[#4b583f] text-white border-[#4b583f]' : completedCount === 0 ? 'bg-white text-stone-600 border-stone-300' : 'bg-[#f4f6f0] text-[#4b583f] border-[#4b583f]/30'}`}
-              >
-                {isComplete && <CheckIcon className="w-3 h-3" />}
-                {statusLabel}
-              </span>
-            </div>
-            <h3 className="font-bold text-stone-900 text-lg mt-1">{pursuit.title}</h3>
-            <p className="text-xs text-stone-500 mt-0.5">
-              {nextStep ? (
-                <>
-                  Next step: <span className="font-semibold text-stone-700">{nextStep.label}</span>
-                </>
-              ) : (
-                'All steps done. Nice work!'
-              )}
-            </p>
-          </div>
-          <div className="flex items-center gap-3 shrink-0">
-            <span className="text-xs text-stone-600 font-medium">
-              {completedCount} of {pursuit.steps.length} steps done
-            </span>
-            <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#4b583f] bg-[#f4f6f0] group-hover:bg-[#e9eee2] px-2.5 py-1.5 rounded-lg">
-              {pursuit.expanded ? 'Hide steps' : 'Show steps'}
-              <ChevronDownIcon className={`w-4 h-4 transition-transform ${pursuit.expanded ? 'rotate-180' : ''}`} />
-            </span>
-          </div>
-        </button>
-
-        <div
-          role="progressbar"
-          aria-label={`${pursuit.title} progress`}
-          aria-valuemin={0}
-          aria-valuemax={pursuit.steps.length}
-          aria-valuenow={completedCount}
-          aria-valuetext={`${completedCount} of ${pursuit.steps.length} steps done`}
-          className="w-full bg-stone-100 h-2 rounded-full overflow-hidden"
-        >
-          <div className="bg-[#4b583f] h-full transition-all duration-300" style={{ width: `${progressPercent}%` }}></div>
-        </div>
-
-        {pursuit.expanded && (
-          <div id={panelId} className="space-y-1 pt-2 border-t border-stone-100">
-            <p className="text-xs text-stone-500 px-2 pb-1">Check off each step as you finish it. Your progress bar updates automatically.</p>
-            {pursuit.steps.map((step, index) => (
-              <label key={step.id} className="flex items-center gap-3 py-2 px-2 hover:bg-stone-50 rounded-lg">
-                <input
-                  type="checkbox"
-                  checked={step.checked}
-                  onChange={() => handleStepToggle(pursuit, step)}
-                  className="w-4 h-4 shrink-0 accent-[#4b583f]"
-                />
-                <span className={`text-sm flex-1 ${step.checked ? 'line-through text-stone-400' : 'text-stone-800'}`}>
-                  <span className="sr-only">Step {index + 1}: </span>
-                  {step.label}
-                </span>
-                {step.checked && (
-                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#4b583f]">
-                    <CheckCircleIcon className="w-3.5 h-3.5" /> Done
-                  </span>
-                )}
-              </label>
-            ))}
-          </div>
-        )}
-      </div>
-    );
-  };
+  // Details and Help dialogs: focus trap, Escape, focus return (D03).
+  useModalFocus(Boolean(selectedOpportunity), detailsDialogRef, closeDetails);
 
   // --- LANDING PAGE ---
-  if (currentView === 'landing') {
+  if (!sessionId && route.name !== 'create' && route.name !== 'profiles') {
     return (
-      <div className="min-h-screen bg-white text-stone-900 flex flex-col font-sans">
-        <header className="w-full border-b border-stone-200 px-8 py-4 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <img src="/MoneyRadarLogo.png" alt="MoneyRadar Logo" className="w-8 h-8 object-contain" />
-            <span className="text-xl font-bold tracking-tight">Money Radar</span>
-          </div>
-          <div className="flex items-center gap-4">
-            <button onClick={() => setCurrentView('signin')} className="text-sm font-medium text-stone-600 hover:text-stone-900 px-4 py-2">
-              Sign In
-            </button>
-            <button onClick={() => setCurrentView('signup')} className="bg-[#4b583f] hover:bg-[#3d4833] text-white text-sm font-medium px-5 py-2 rounded-lg transition">
-              Get Started
-            </button>
-          </div>
-        </header>
-
-        <main className="flex-1 max-w-5xl mx-auto px-6 py-16 flex flex-col md:flex-row items-center justify-between gap-12">
-          <div className="flex-1 text-left space-y-6">
-            <div className="inline-block bg-[#f4f6f0] text-[#4b583f] text-xs font-semibold px-3 py-1 rounded-full uppercase tracking-wider">
-              Smart Financial Discovery
-            </div>
-            <h1 className="text-4xl md:text-5xl font-extrabold text-stone-900 leading-tight">
-              Find financial opportunities tailored for you.
-            </h1>
-            <p className="text-lg text-stone-600">
-              Discover grants, tax credits, employment benefits, and more — curated specifically using your profile.
-            </p>
-            <div className="flex flex-col sm:flex-row gap-4 pt-4">
-              <button onClick={() => setCurrentView('signup')} className="bg-[#4b583f] hover:bg-[#3d4833] text-white font-medium py-3 px-8 rounded-xl shadow-md transition text-center">
-                Get Started
-              </button>
-              <button onClick={() => setCurrentView('signin')} className="bg-stone-100 hover:bg-stone-200 text-stone-800 font-medium py-3 px-8 rounded-xl transition text-center">
-                Sign In
-              </button>
-            </div>
-          </div>
-          <div className="flex-1 flex justify-center">
-            <div className="w-72 h-72 md:w-96 md:h-96 bg-[#f4f6f0] rounded-3xl border-2 border-[#4b583f]/20 flex items-center justify-center shadow-lg relative">
-              <img src="/MoneyRadarLogo.png" alt="MoneyRadar Logo" className="w-48 h-48 md:w-64 md:h-64 object-contain animate-pulse" />
-            </div>
-          </div>
-        </main>
-      </div>
+      <>
+        <LandingPage onCreate={() => navigate('/create')} onOpenProfiles={() => navigate('/profiles')} onGuest={startGuest} />
+        <Toast toast={toast} onDismiss={dismissToast} />
+      </>
     );
   }
 
-  // --- SIGN IN PAGE ---
-  if (currentView === 'signin') {
+  // --- PROFILE SCREENS (browser-local demo profiles; no passwords) ---
+  if (route.name === 'create') {
     return (
-      <div className="min-h-screen bg-stone-50 flex flex-col justify-center py-12 sm:px-6 lg:px-8">
-        <div className="sm:mx-auto sm:w-full sm:max-w-md">
-          <div className="flex justify-center items-center gap-2 mb-4">
-            <img src="/MoneyRadarLogo.png" alt="MoneyRadar Logo" className="w-8 h-8 object-contain" />
-            <span className="text-xl font-bold tracking-tight">Money Radar</span>
-          </div>
-          <h2 className="text-center text-3xl font-extrabold text-stone-900">Sign In</h2>
-          <p className="mt-2 text-center text-sm text-stone-600">Welcome back. Log in to your account.</p>
-        </div>
-
-        <div className="mt-8 sm:mx-auto sm:w-full sm:max-w-md">
-          <div className="bg-white py-8 px-6 shadow-xl rounded-2xl border border-stone-200 sm:px-10 space-y-6">
-            <div>
-              <label className="block text-xs font-semibold text-stone-700 uppercase mb-1">Email</label>
-              <input type="email" placeholder="Enter your email" className="w-full px-4 py-2 border border-stone-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#4b583f]" />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-stone-700 uppercase mb-1">Password</label>
-              <input type="password" placeholder="Enter your password" className="w-full px-4 py-2 border border-stone-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#4b583f]" />
-              <div className="text-right mt-1">
-                <a href="#" className="text-xs text-[#4b583f] hover:underline">Forgot password?</a>
-              </div>
-            </div>
-
-            <button onClick={() => setCurrentView('dashboard')} className="w-full bg-[#4b583f] hover:bg-[#3d4833] text-white font-medium py-2.5 rounded-lg transition">
-              Sign In
-            </button>
-
-            <div className="relative flex py-2 items-center">
-              <div className="flex-grow border-t border-stone-200"></div>
-              <span className="flex-shrink mx-4 text-xs text-stone-400 uppercase">or</span>
-              <div className="flex-grow border-t border-stone-200"></div>
-            </div>
-
-            <button onClick={() => setCurrentView('dashboard')} className="w-full border border-stone-300 bg-white hover:bg-stone-50 text-stone-700 font-medium py-2.5 rounded-lg transition flex items-center justify-center gap-2 text-sm">
-              Continue with Google
-            </button>
-
-            <p className="text-center text-sm text-stone-600 mt-4">
-              Don't have an account?{' '}
-              <button onClick={() => setCurrentView('signup')} className="text-[#4b583f] font-semibold hover:underline">Sign Up</button>
-            </p>
-            <div className="text-center mt-2">
-              <button onClick={() => setCurrentView('landing')} className="text-xs text-stone-500 hover:underline">← Back to home</button>
-            </div>
-          </div>
-        </div>
-      </div>
+      <>
+        <CreateProfileScreen
+          existingProfiles={profiles}
+          isGuest={isGuest}
+          storagePersistent={storagePersistent}
+          onCreate={handleCreateProfile}
+          onOpenExisting={() => navigate('/profiles')}
+          onGuest={startGuest}
+          onHome={() => navigate(isGuest ? '/explore' : '/')}
+        />
+        <Toast toast={toast} onDismiss={dismissToast} />
+      </>
     );
   }
 
-  // --- SIGN UP PAGE ---
-  if (currentView === 'signup') {
+  if (route.name === 'profiles') {
     return (
-      <div className="min-h-screen bg-stone-50 flex flex-col justify-center py-12 sm:px-6 lg:px-8">
-        <div className="sm:mx-auto sm:w-full sm:max-w-md">
-          <div className="flex justify-center items-center gap-2 mb-4">
-            <img src="/MoneyRadarLogo.png" alt="MoneyRadar Logo" className="w-8 h-8 object-contain" /><span className="text-xl font-bold tracking-tight">Money Radar</span>
-          </div>
-          <h2 className="text-center text-3xl font-extrabold text-stone-900">Sign Up</h2>
-          <p className="mt-2 text-center text-sm text-stone-600">Create an account to find opportunities.</p>
-        </div>
-
-        <div className="mt-8 sm:mx-auto sm:w-full sm:max-w-md">
-          <div className="bg-white py-8 px-6 shadow-xl rounded-2xl border border-stone-200 sm:px-10 space-y-4">
-            <div>
-              <label className="block text-xs font-semibold text-stone-700 uppercase mb-1">Full Name</label>
-              <input type="text" placeholder="Enter your full name" className="w-full px-4 py-2 border border-stone-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#4b583f]" />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-stone-700 uppercase mb-1">Email Address</label>
-              <input type="email" placeholder="Enter your email" className="w-full px-4 py-2 border border-stone-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#4b583f]" />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-stone-700 uppercase mb-1">Password</label>
-              <input type="password" placeholder="Create a password" className="w-full px-4 py-2 border border-stone-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#4b583f]" />
-            </div>
-            <p className="text-xs text-stone-500">We'll use your profile to match you with relevant financial opportunities.</p>
-
-            <div>
-              <label className="block text-xs font-semibold text-stone-700 uppercase mb-1">Employment Status</label>
-              <select
-                value={profile.employment}
-                onChange={(e) => setProfile({ ...profile, employment: e.target.value })}
-                className="w-full px-4 py-2 border border-stone-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-[#4b583f]"
-              >
-                {PROFILE_OPTIONS.employment.map((option) => (
-                  <option key={option} value={option}>{option}</option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-stone-700 uppercase mb-1">Income Range</label>
-              <select
-                value={profile.income}
-                onChange={(e) => setProfile({ ...profile, income: e.target.value })}
-                className="w-full px-4 py-2 border border-stone-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-[#4b583f]"
-              >
-                {PROFILE_OPTIONS.income.map((option) => (
-                  <option key={option} value={option}>{option}</option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-stone-700 uppercase mb-1">Education Level</label>
-              <select
-                value={profile.education}
-                onChange={(e) => setProfile({ ...profile, education: e.target.value })}
-                className="w-full px-4 py-2 border border-stone-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-[#4b583f]"
-              >
-                {PROFILE_OPTIONS.education.map((option) => (
-                  <option key={option} value={option}>{option}</option>
-                ))}
-              </select>
-            </div>
-
-            <button onClick={() => setCurrentView('dashboard')} className="w-full bg-[#4b583f] hover:bg-[#3d4833] text-white font-medium py-2.5 rounded-lg transition mt-4">
-              Create Account
-            </button>
-
-            <p className="text-center text-sm text-stone-600 mt-4">
-              Already have an account?{' '}
-              <button onClick={() => setCurrentView('signin')} className="text-[#4b583f] font-semibold hover:underline">Log in →</button>
-            </p>
-            <div className="text-center mt-2">
-              <button onClick={() => setCurrentView('landing')} className="text-xs text-stone-500 hover:underline">← Back to home</button>
-            </div>
-          </div>
-        </div>
-      </div>
+      <>
+        <ProfilePickerScreen
+          profiles={profiles}
+          storagePersistent={storagePersistent}
+          onOpen={openProfile}
+          onDelete={deleteProfile}
+          onCreate={() => navigate('/create')}
+          onGuest={startGuest}
+          onHome={() => navigate(sessionId ? '/explore' : '/')}
+        />
+        <Toast toast={toast} onDismiss={dismissToast} />
+      </>
     );
   }
 
@@ -722,7 +508,7 @@ export default function App() {
       {/* Top Header & Navigation Bar */}
       <header className="bg-white border-b border-stone-200 sticky top-0 z-40">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-8 min-w-0">
+          <div className="flex items-center gap-4 lg:gap-8 min-w-0">
             <button
               type="button"
               onClick={() => navigateTo('explore')}
@@ -730,7 +516,7 @@ export default function App() {
               className="flex items-center gap-2 rounded-lg"
             >
               <img src="/MoneyRadarLogo.png" alt="" className="w-8 h-8 object-contain" />
-              <span className="text-lg font-bold tracking-tight">Money Radar</span>
+              <span className="text-lg font-bold tracking-tight md:hidden lg:inline">Money Radar</span>
             </button>
 
             <nav aria-label="Main" className="hidden md:flex items-center gap-1">
@@ -742,7 +528,7 @@ export default function App() {
                     type="button"
                     onClick={() => navigateTo(id)}
                     aria-current={isActive ? 'page' : undefined}
-                    className={`relative flex items-center gap-2 px-3 lg:px-4 py-2 rounded-lg text-sm font-medium transition ${isActive ? 'bg-[#f4f6f0] text-[#4b583f] font-semibold after:absolute after:inset-x-3 after:-bottom-[13px] after:h-0.5 after:bg-[#4b583f]' : 'text-stone-600 hover:bg-stone-100 hover:text-stone-900 active:bg-stone-200'}`}
+                    className={`relative flex items-center gap-2 whitespace-nowrap px-3 lg:px-4 py-2 rounded-lg text-sm font-medium transition ${isActive ? 'bg-[#f4f6f0] text-[#4b583f] font-semibold after:absolute after:inset-x-3 after:-bottom-[13px] after:h-0.5 after:bg-[#4b583f]' : 'text-stone-600 hover:bg-stone-100 hover:text-stone-900 active:bg-stone-200'}`}
                   >
                     <Icon className="w-4 h-4" />
                     {label}
@@ -752,30 +538,24 @@ export default function App() {
             </nav>
           </div>
 
-          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-            {!showGuide && (
-              <button
-                type="button"
-                onClick={() => setShowGuide(true)}
-                className="flex items-center gap-1.5 text-sm font-medium text-stone-600 hover:text-stone-900 hover:bg-stone-100 px-2.5 py-2 rounded-lg"
-              >
-                <HelpIcon className="w-4 h-4" />
-                <span className="hidden sm:inline">Guide</span>
-                <span className="sr-only sm:hidden">Show guide</span>
-              </button>
-            )}
-            <button type="button" onClick={signOut} className="text-sm font-medium text-stone-500 hover:text-stone-800 hover:bg-stone-100 px-2.5 py-2 rounded-lg">
-              Sign Out
-            </button>
+          <div className="flex items-center gap-1 sm:gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => navigateTo('radar')}
-              aria-label="Your profile (My Radar)"
-              title="Your profile"
-              className="w-9 h-9 rounded-full bg-stone-200 hover:bg-stone-300 flex items-center justify-center text-stone-700 border border-stone-300"
+              onClick={() => setHelpTopic(activeTab)}
+              aria-label="Help: how this page works"
+              className="flex items-center gap-1.5 text-sm font-medium text-stone-600 hover:text-stone-900 hover:bg-stone-100 px-2.5 py-2 rounded-lg"
             >
-              <UserIcon className="w-5 h-5" />
+              <HelpIcon className="w-5 h-5 lg:w-4 lg:h-4" />
+              <span className="hidden lg:inline" aria-hidden="true">Help</span>
             </button>
+            <ProfileMenu
+              name={currentProfileName}
+              isGuest={isGuest}
+              onEditProfile={openProfileEditor}
+              onSwitchProfile={() => navigate('/profiles')}
+              onCreateProfile={() => navigate('/create')}
+              onSignOut={signOut}
+            />
           </div>
         </div>
       </header>
@@ -806,29 +586,43 @@ export default function App() {
       </nav>
 
       {/* Main Content Area */}
-      <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 pt-6 pb-28 md:py-8 space-y-6">
-        {tabHistory.length > 0 && (
-          <button
-            type="button"
-            onClick={goBack}
-            className="inline-flex items-center gap-2 text-sm font-semibold text-[#4b583f] hover:bg-[#f4f6f0] active:bg-[#e9eee2] -ml-2 px-2 py-1.5 rounded-lg"
-          >
-            <BackIcon className="w-4 h-4" />
-            Back to {TAB_LABELS[tabHistory[tabHistory.length - 1]]}
-          </button>
+      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 pt-6 pb-28 md:pt-8 md:pb-12 space-y-6">
+        {!storagePersistent && (
+          <p role="alert" className="bg-rose-50 border border-rose-200 text-rose-900 text-sm rounded-xl px-4 py-3">
+            This browser is blocking storage, so your answers and progress will be lost when you close or refresh this page.
+          </p>
         )}
 
-        {showGuide && <WelcomeGuide activeTab={activeTab} onNavigate={navigateTo} onDismiss={dismissGuide} />}
+        {showGuide && (
+          <WelcomeGuide activeTab={activeTab} onNavigate={navigateTo} onDismiss={dismissGuide} onOpenHelp={() => setHelpTopic(activeTab)} />
+        )}
 
         {/* TAB 1: EXPLORE */}
         {activeTab === 'explore' && (
           <div className="space-y-6">
-            <div>
-              <h1 className="text-3xl font-extrabold text-stone-900">Explore Opportunities</h1>
-              <p className="text-stone-600 text-sm mt-1">Browse available grants, tax credits, and financial benefits.</p>
-            </div>
+            <PageHeader
+              title="Explore Opportunities"
+              description="Scholarships, grants, work programs, tax benefits and loans that are easy to overlook. Each one links to its official source."
+              onHelp={() => setHelpTopic('explore')}
+            />
 
-            {/* Search & category filters */}
+            {!profileStarted && (
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-[#f4f6f0] border border-[#4b583f]/25 rounded-xl px-4 py-3 text-sm text-stone-700">
+                <p>
+                  <span className="font-semibold text-stone-900">Want to know what fits you?</span> Answer a few optional
+                  questions to see a match label on every opportunity.
+                </p>
+                <button
+                  type="button"
+                  onClick={openProfileEditor}
+                  className="self-start sm:self-auto shrink-0 bg-[#4b583f] hover:bg-[#3d4833] text-white font-medium px-3 py-1.5 rounded-lg"
+                >
+                  Personalize
+                </button>
+              </div>
+            )}
+
+            {/* Search, categories, filters and sorting */}
             <div className="space-y-4">
               <div className="relative">
                 <label htmlFor="explore-search" className="sr-only">Search opportunities</label>
@@ -845,7 +639,7 @@ export default function App() {
                       setExploreSearch('');
                     }
                   }}
-                  placeholder="Search by name or description"
+                  placeholder="Search by name, provider or keyword"
                   autoComplete="off"
                   className="w-full pl-11 pr-11 py-3 bg-white border border-stone-300 rounded-xl text-sm text-stone-900 placeholder:text-stone-400 shadow-sm focus:outline-none focus:ring-2 focus:ring-[#4b583f] focus:border-transparent [&::-webkit-search-cancel-button]:appearance-none"
                 />
@@ -862,9 +656,13 @@ export default function App() {
                 )}
               </div>
 
-              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                <div role="group" aria-label="Filter by category" className="flex flex-wrap gap-2">
-                  {EXPLORE_CATEGORIES.map(({ id, label }) => {
+              <div>
+                <div
+                  role="group"
+                  aria-label="Filter by category"
+                  className="-mx-4 px-4 sm:mx-0 sm:px-0 flex gap-2 overflow-x-auto sm:flex-wrap pb-1"
+                >
+                  {EXPLORE_CATEGORIES.map(({ id, label, description }) => {
                     const isSelected = exploreCategory === id;
                     return (
                       <button
@@ -872,27 +670,78 @@ export default function App() {
                         type="button"
                         onClick={() => setExploreCategory(id)}
                         aria-pressed={isSelected}
-                        className={`px-4 py-2 rounded-full text-sm font-medium border transition ${isSelected ? 'bg-[#4b583f] border-[#4b583f] text-white' : 'bg-white border-stone-300 text-stone-700 hover:bg-stone-100 active:bg-stone-200'}`}
+                        title={description}
+                        className={`shrink-0 whitespace-nowrap px-4 py-2 rounded-full text-sm font-medium border transition ${isSelected ? 'bg-[#4b583f] border-[#4b583f] text-white' : 'bg-white border-stone-300 text-stone-700 hover:bg-stone-100 active:bg-stone-200'}`}
                       >
                         {label}
                       </button>
                     );
                   })}
                 </div>
-                <div className="flex items-center gap-3">
-                  <p className="text-sm text-stone-600" aria-live="polite">
-                    Showing {filteredOpportunities.length} of {opportunitiesList.length} opportunities
-                  </p>
-                  {hasExploreFilters && (
-                    <button
-                      type="button"
-                      onClick={resetExploreFilters}
-                      className="text-sm font-semibold text-[#4b583f] hover:bg-[#f4f6f0] px-2 py-1 rounded-md"
-                    >
-                      Reset filters
-                    </button>
-                  )}
+                <p className="text-xs text-stone-600 mt-1.5">{exploreCategoryInfo?.description}</p>
+              </div>
+
+              <div className="flex flex-col lg:flex-row lg:items-center gap-3 lg:gap-6 bg-white border border-stone-200 rounded-xl p-3">
+                <div className="flex items-center gap-2">
+                  <label htmlFor="explore-sort" className="text-sm font-medium text-stone-700 whitespace-nowrap">Sort by</label>
+                  <select
+                    id="explore-sort"
+                    value={exploreSort}
+                    onChange={(e) => setExploreSort(e.target.value)}
+                    className="min-w-0 flex-1 px-3 py-2 bg-white border border-stone-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-[#4b583f]"
+                  >
+                    {SORT_OPTIONS.map((option) => (
+                      <option key={option.id} value={option.id}>{option.label}</option>
+                    ))}
+                  </select>
                 </div>
+                <label className="flex items-center gap-2 text-sm text-stone-700">
+                  <input
+                    type="checkbox"
+                    checked={exploreSavedOnly}
+                    onChange={(e) => setExploreSavedOnly(e.target.checked)}
+                    className="w-4 h-4 accent-[#4b583f]"
+                  />
+                  Saved only ({queueIds.length})
+                </label>
+                <label className={`flex items-center gap-2 text-sm ${profileStarted ? 'text-stone-700' : 'text-stone-500'}`}>
+                  <input
+                    type="checkbox"
+                    checked={exploreHideMismatches && profileStarted}
+                    disabled={!profileStarted}
+                    onChange={(e) => setExploreHideMismatches(e.target.checked)}
+                    aria-describedby={!profileStarted ? "hide-mismatch-help" : undefined}
+                    className="w-4 h-4 accent-[#4b583f]"
+                  />
+                  Hide “Does not match known criteria”
+                </label>
+              </div>
+              {(exploreSort === 'amount' || exploreSort === 'deadline' || !profileStarted) && (
+              <p id="hide-mismatch-help" className="text-xs text-stone-500 -mt-2">
+                {exploreSort === 'amount'
+                  ? 'Amount sorting ranks grants and scholarships only. Loans, tax benefits, earnings and employer benefits are a different kind of money, so they are listed after them. Figures from an earlier year are labeled on the card.'
+                  : exploreSort === 'relevance' && !profileStarted
+                    ? 'Answer profile questions in My Radar to rank by best match. Until then, results keep their default order.'
+                    : exploreSort === 'deadline'
+                      ? 'Items without a fixed date (rolling, varies or tax-time) are listed last.'
+                      : 'Match filtering becomes available after you answer profile questions.'}
+              </p>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p className="text-sm text-stone-600" aria-live="polite">
+                  Showing {filteredOpportunities.length} of {opportunitiesList.length} opportunities
+                  <span className="text-stone-500"> · {compareIds.length} of {MAX_COMPARE} selected for comparison</span>
+                </p>
+                {hasExploreFilters && (
+                  <button
+                    type="button"
+                    onClick={resetExploreFilters}
+                    className="text-sm font-semibold text-[#4b583f] hover:bg-[#f4f6f0] px-2 py-1 rounded-md"
+                  >
+                    Reset filters
+                  </button>
+                )}
               </div>
             </div>
 
@@ -901,9 +750,14 @@ export default function App() {
                 <p className="text-sm text-stone-700 font-medium">
                   No opportunities match
                   {searchTerm ? <> “{exploreSearch.trim()}”</> : null}
-                  {exploreCategory !== 'ALL' ? <> in {exploreCategoryLabel}</> : null}.
+                  {exploreCategory !== 'ALL' ? <> in {exploreCategoryInfo?.label}</> : null}
+                  {exploreSavedOnly ? <> among your saved items</> : null}.
                 </p>
-                <p className="text-sm text-stone-600">Try a different search term or category.</p>
+                <p className="text-sm text-stone-600">
+                  {exploreSavedOnly && queueIds.length === 0
+                    ? 'You have not saved anything yet. Turn off “Saved only” to see everything.'
+                    : 'Try a different search term, choose another category, or clear the filters.'}
+                </p>
                 <button
                   type="button"
                   onClick={resetExploreFilters}
@@ -914,33 +768,21 @@ export default function App() {
               </div>
             )}
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+            <h2 className="sr-only">Results</h2>
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
               {filteredOpportunities.map((item) => (
-                <button
+                <OpportunityCard
                   key={item.id}
-                  type="button"
-                  onClick={() => setSelectedOpportunity(item)}
-                  aria-label={`View details: ${item.title}`}
-                  className="group text-left bg-white p-6 rounded-2xl border border-stone-200 shadow-sm hover:shadow-md hover:border-[#4b583f]/60 active:bg-stone-50 transition flex flex-col justify-between"
-                >
-                  <div>
-                    <div className="flex items-center justify-between gap-2">
-                      <CategoryBadge category={item.category} />
-                      {queueIds.includes(item.id) && (
-                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-stone-500">
-                          <CheckIcon className="w-3.5 h-3.5" /> In queue
-                        </span>
-                      )}
-                    </div>
-                    <h3 className="text-lg font-bold text-stone-900 mt-3">{item.title}</h3>
-                    <p className="text-sm font-semibold text-stone-800 mt-1">{item.value}</p>
-                    <p className="text-sm text-stone-600 mt-1">{item.description}</p>
-                  </div>
-                  <span className="mt-6 inline-flex items-center gap-1 text-sm font-semibold text-[#4b583f] group-hover:underline">
-                    View details
-                    <ArrowRightIcon className="w-4 h-4 transition-transform group-hover:translate-x-0.5" />
-                  </span>
-                </button>
+                  item={item}
+                  match={matchById[item.id]}
+                  showMatch={profileStarted}
+                  isSaved={queueIds.includes(item.id)}
+                  isCompared={compareIds.includes(item.id)}
+                  trackingLabel={trackingLabelFor(item.id)}
+                  onView={openDetails}
+                  onToggleSave={toggleSave}
+                  onToggleCompare={toggleCompare}
+                />
               ))}
             </div>
           </div>
@@ -949,111 +791,138 @@ export default function App() {
         {/* TAB 2: MY RADAR */}
         {activeTab === 'radar' && (
           <div className="space-y-6">
-            <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-3">
-              <div>
-                <h1 className="text-3xl font-extrabold text-stone-900">My Radar</h1>
-                <p className="text-stone-600 text-sm mt-1">Opportunities matched to your profile.</p>
-              </div>
-              <button
-                type="button"
-                onClick={isEditingProfile ? cancelProfileEdit : openProfileEditor}
-                aria-expanded={isEditingProfile}
-                aria-controls="profile-questionnaire"
-                className="self-start sm:self-auto bg-stone-100 hover:bg-stone-200 active:bg-stone-300 border border-stone-200 text-stone-800 text-sm font-medium px-4 py-2 rounded-lg transition"
-              >
-                {isEditingProfile ? 'Close Questionnaire' : 'Edit Profile Questionnaire'}
-              </button>
-            </div>
+            <PageHeader
+              title="My Radar"
+              description="Opportunities compared with the profile answers you choose to share. Results are preliminary; each provider makes the final eligibility decision."
+              onHelp={() => setHelpTopic('radar')}
+            />
 
-            {/* Profile Overview */}
-            <div className="bg-white p-6 rounded-2xl border border-stone-200 shadow-sm">
-              <div className="flex justify-between items-center mb-4">
-                <h3 className="font-bold text-stone-900 text-base">Your Profile</h3>
-                <span className="text-xs text-[#4b583f] font-semibold bg-[#f4f6f0] px-2.5 py-1 rounded-full">Active Scanner</span>
-              </div>
-              <div className="grid grid-cols-2 md:grid-cols-3 gap-4 text-sm text-stone-700">
-                <div><span className="text-stone-400 block text-xs">Employment</span> {profile.employment}</div>
-                <div><span className="text-stone-400 block text-xs">Education</span> {profile.education}</div>
-                <div><span className="text-stone-400 block text-xs">Income</span> {profile.income}</div>
-                <div><span className="text-stone-400 block text-xs">Location</span> {profile.location}</div>
-                <div><span className="text-stone-400 block text-xs">Experience</span> {profile.experience}</div>
-                <div><span className="text-stone-400 block text-xs">Current Goal</span> {profile.goal}</div>
-              </div>
-            </div>
-
-            {/* Questionnaire panel */}
-            {isEditingProfile && (
-              <div id="profile-questionnaire" className="bg-[#f4f6f0] p-6 rounded-2xl border border-[#4b583f]/30 space-y-4">
-                <h3 className="font-bold text-[#4b583f] text-lg">Update Profile Questionnaire</h3>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {PROFILE_FIELDS.map(({ key, label }) => {
-                    const options = PROFILE_OPTIONS[key];
-                    return (
-                      <div key={key}>
-                        <label htmlFor={`profile-${key}`} className="block text-xs font-semibold text-stone-700 mb-1">{label}</label>
-                        <select
-                          id={`profile-${key}`}
-                          value={profileDraft[key]}
-                          onChange={(e) => setProfileDraft({ ...profileDraft, [key]: e.target.value })}
-                          className="w-full px-3 py-2 bg-white border border-stone-300 rounded-lg text-sm"
-                        >
-                          {/* Keep an older free-text answer selectable until the user picks a listed option. */}
-                          {!options.includes(profileDraft[key]) && <option value={profileDraft[key]}>{profileDraft[key]}</option>}
-                          {options.map((option) => (
-                            <option key={option} value={option}>{option}</option>
-                          ))}
-                        </select>
-                      </div>
-                    );
-                  })}
+            {/* Profile overview, edited in place */}
+            <section
+              ref={profileEditorRef}
+              tabIndex={-1}
+              aria-labelledby="profile-heading"
+              className={`scroll-mt-24 p-5 sm:p-6 rounded-2xl border shadow-sm space-y-4 outline-none focus-visible:ring-2 focus-visible:ring-[#4b583f]/40 ${isEditingProfile ? 'bg-[#f4f6f0] border-[#4b583f]/40' : 'bg-white border-stone-200'}`}
+            >
+              <div className="flex flex-col sm:flex-row sm:justify-between sm:items-start gap-3">
+                <div>
+                  <h2 id="profile-heading" className="font-bold text-stone-900 text-lg">
+                    {isEditingProfile ? 'Edit your answers' : 'Your profile'}
+                  </h2>
+                  <p className="text-xs text-stone-600 mt-0.5">
+                    {completeness.answered} of {completeness.total} questions answered
+                    {isEditingProfile && ' · Skip any question. Unanswered questions are never guessed.'}
+                  </p>
                 </div>
-                <div className="flex flex-wrap items-center gap-3">
+                {!isEditingProfile && (
                   <button
                     type="button"
-                    onClick={saveProfile}
-                    className="bg-[#4b583f] hover:bg-[#3d4833] active:bg-[#323b2a] text-white text-sm font-medium px-6 py-2.5 rounded-lg transition"
+                    onClick={openProfileEditor}
+                    aria-controls="profile-heading"
+                    className="self-start bg-[#4b583f] hover:bg-[#3d4833] active:bg-[#323b2a] text-white text-sm font-medium px-4 py-2 rounded-lg transition"
                   >
-                    Save and Scan
+                    {profileStarted ? 'Edit answers' : 'Answer questions'}
                   </button>
-                  <button
-                    type="button"
-                    onClick={cancelProfileEdit}
-                    className="text-sm font-medium text-stone-700 hover:bg-white/70 active:bg-white px-4 py-2.5 rounded-lg"
-                  >
-                    Cancel
-                  </button>
-                </div>
+                )}
               </div>
-            )}
 
-            {/* Recommendations */}
-            <div className="space-y-4">
-              <div className="flex justify-between items-center">
-                <h3 className="font-bold text-stone-900 text-lg">Recommended for You ({recommendations.length})</h3>
-                <button
-                  type="button"
-                  onClick={() => showToast(`Scan complete. ${matchSummary(recommendations.length)}`, recommendations.length ? 'success' : 'info')}
-                  className="text-xs text-[#4b583f] font-semibold hover:underline hover:bg-[#f4f6f0] px-2 py-1 rounded-md"
-                >
-                  Scan again
-                </button>
-              </div>
-              <p className="text-xs text-stone-500 -mt-2">
-                Matched using your profile answers, best fit first. These are estimates; always confirm eligibility with the provider.
-              </p>
-
-              {recommendations.length === 0 && (
-                <div className="bg-white p-6 rounded-2xl border border-dashed border-stone-300 text-center space-y-3">
-                  <p className="text-sm text-stone-700 font-medium">No opportunities match your current answers.</p>
-                  <p className="text-sm text-stone-600">Try updating your profile questionnaire, or browse everything in Explore.</p>
-                  <div className="flex flex-wrap justify-center gap-2">
+              {isEditingProfile ? (
+                <>
+                  <ProfileForm value={profileDraft} onChange={setProfileDraft} idPrefix="edit" />
+                  <div className="flex flex-wrap items-center gap-3">
                     <button
                       type="button"
-                      onClick={openProfileEditor}
-                      className="text-sm font-semibold text-[#4b583f] hover:bg-[#f4f6f0] px-3 py-2 rounded-lg"
+                      onClick={saveProfile}
+                      className="bg-[#4b583f] hover:bg-[#3d4833] active:bg-[#323b2a] text-white text-sm font-medium px-6 py-2.5 rounded-lg transition"
                     >
-                      Edit Profile Questionnaire
+                      Save answers
                     </button>
+                    <button
+                      type="button"
+                      onClick={cancelProfileEdit}
+                      className="text-sm font-medium text-stone-700 hover:bg-white/70 active:bg-white px-4 py-2.5 rounded-lg"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <dl className="grid grid-cols-2 lg:grid-cols-4 gap-x-6 gap-y-3 text-sm">
+                  {applicableFields(profile).map((field) => (
+                    <div key={field.key}>
+                      <dt className="text-stone-500 text-xs">{field.shortLabel}</dt>
+                      <dd className={profile[field.key] == null ? 'text-stone-500 italic' : 'text-stone-800 font-medium'}>
+                        {optionLabel(field.key, profile[field.key])}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+              )}
+            </section>
+
+            {/* Recommendations */}
+            <section className="space-y-4" aria-labelledby="recommendations-heading">
+              <div>
+                <h2 id="recommendations-heading" className="font-bold text-stone-900 text-lg">
+                  Recommended for you {profileStarted && `(${recommendations.length})`}
+                </h2>
+                {profileStarted && (
+                  <p className="text-xs text-stone-500 mt-0.5" aria-live="polite">
+                    Matches update automatically when you save your answers.
+                    {formatUpdated(userData.profileUpdatedAt) && ` Last updated ${formatUpdated(userData.profileUpdatedAt)}.`}
+                  </p>
+                )}
+                {profileStarted && (
+                  <ul className="mt-3 flex flex-wrap gap-2" aria-label="Results by match level">
+                    {STATUS_ORDER.map((status) => (
+                      <li
+                        key={status}
+                        className="inline-flex items-center gap-1.5 text-xs font-medium text-stone-700 bg-white border border-stone-200 rounded-full px-2.5 py-1"
+                      >
+                        <span className="font-bold text-stone-900">{statusCounts[status]}</span> {MATCH_STATUS[status].label}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              <details className="bg-white border border-stone-200 rounded-xl px-4 py-3 text-sm text-stone-700">
+                <summary className="font-semibold text-[#4b583f] cursor-pointer">How matching works</summary>
+                <div className="mt-3 space-y-2">
+                  <p>
+                    Each opportunity lists requirements. Money Radar checks the ones your answers can confirm, such as where
+                    you live or whether you are enrolled. Missing answers, &quot;Prefer not to say&quot; and &quot;Not
+                    sure&quot; are treated as unknown, never guessed. Some requirements, such as your employer or field of
+                    study, can only be confirmed by the provider.
+                  </p>
+                  <ul className="space-y-1">
+                    {Object.entries(MATCH_STATUS).map(([status, info]) => (
+                      <li key={status}>
+                        <span className="font-semibold text-stone-900">{info.label}:</span> {info.description}
+                      </li>
+                    ))}
+                  </ul>
+                  <p>Results are ranked by match level, then by whether they fit your main goal. No percentages are invented.</p>
+                </div>
+              </details>
+
+              {!profileStarted ? (
+                <div className="bg-white p-6 rounded-2xl border border-dashed border-stone-300 text-center space-y-3">
+                  <p className="text-sm text-stone-800 font-medium">Answer a few questions to see which opportunities fit you.</p>
+                  <p className="text-sm text-stone-600">
+                    Every question is optional. Until you answer, nothing is recommended, so you can still browse all{' '}
+                    {opportunitiesList.length} opportunities in Explore.
+                  </p>
+                  <div className="flex flex-wrap justify-center gap-2">
+                    {!isEditingProfile && (
+                      <button
+                        type="button"
+                        onClick={openProfileEditor}
+                        className="bg-[#4b583f] hover:bg-[#3d4833] text-white text-sm font-medium px-4 py-2 rounded-lg"
+                      >
+                        Answer questions
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={browseAllInExplore}
@@ -1064,117 +933,158 @@ export default function App() {
                     </button>
                   </div>
                 </div>
+              ) : recommendations.length === 0 ? (
+                <div className="bg-white p-6 rounded-2xl border border-dashed border-stone-300 text-center space-y-3">
+                  <p className="text-sm text-stone-700 font-medium">No opportunities match your current answers yet.</p>
+                  <p className="text-sm text-stone-600">
+                    Answer more questions, review your answers, or browse everything in Explore.
+                  </p>
+                  <div className="flex flex-wrap justify-center gap-2">
+                    {!isEditingProfile && (
+                      <button
+                        type="button"
+                        onClick={openProfileEditor}
+                        className="text-sm font-semibold text-[#4b583f] hover:bg-[#f4f6f0] px-3 py-2 rounded-lg"
+                      >
+                        Edit answers
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={browseAllInExplore}
+                      className="inline-flex items-center gap-1.5 text-sm font-semibold text-[#4b583f] hover:bg-[#f4f6f0] px-3 py-2 rounded-lg"
+                    >
+                      Browse Explore
+                      <ArrowRightIcon className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                  {recommendations.map((item) => (
+                    <OpportunityCard
+                      key={item.id}
+                      item={item}
+                      match={item.match}
+                      showMatch
+                      reasons={[...item.match.checks.filter((c) => c.state === 'met').map((c) => c.label), item.match.goalNote].filter(Boolean)}
+                      isSaved={queueIds.includes(item.id)}
+                      isCompared={compareIds.includes(item.id)}
+                      trackingLabel={trackingLabelFor(item.id)}
+                      onView={openDetails}
+                      onToggleSave={toggleSave}
+                      onToggleCompare={toggleCompare}
+                    />
+                  ))}
+                </div>
               )}
 
-              {recommendations.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setSelectedOpportunity(item)}
-                  aria-label={`View details: ${item.title}`}
-                  className="group w-full text-left bg-white p-5 rounded-2xl border border-stone-200 shadow-sm hover:shadow-md hover:border-[#4b583f]/60 active:bg-stone-50 transition flex justify-between items-center gap-4"
-                >
-                  <div className="min-w-0">
-                    <CategoryBadge category={item.category} />
-                    <h4 className="font-bold text-stone-900 mt-2">{item.title}</h4>
-                    <p className="text-xs text-stone-600 mt-1">
-                      <span className="font-semibold text-[#4b583f]">Why it may fit:</span> {item.reasons.join(' · ')}
-                    </p>
-                  </div>
-                  <span className="shrink-0 inline-flex items-center gap-1 text-sm font-semibold text-[#4b583f] group-hover:underline">
-                    <span className="hidden sm:inline">View details</span>
-                    <span className="sm:hidden">Details</span>
-                    <ArrowRightIcon className="w-4 h-4" />
-                  </span>
-                </button>
-              ))}
-
-              {recommendations.length > 0 && recommendations.length < opportunitiesList.length && (
+              {profileStarted && (statusCounts['needs-info'] > 0 || statusCounts.mismatch > 0) && (
                 <p className="text-sm text-stone-600">
-                  {opportunitiesList.length - recommendations.length} other {opportunitiesList.length - recommendations.length === 1 ? 'opportunity does' : 'opportunities do'} not match your current answers.{' '}
-                  <button
-                    type="button"
-                    onClick={browseAllInExplore}
-                    className="font-semibold text-[#4b583f] hover:underline"
-                  >
+                  Not listed: {statusCounts['needs-info']} need more information and {statusCounts.mismatch} do not match your
+                  known answers.{' '}
+                  <button type="button" onClick={browseAllInExplore} className="font-semibold text-[#4b583f] hover:underline">
                     See all opportunities in Explore
                   </button>
                 </p>
               )}
-            </div>
+            </section>
           </div>
         )}
 
         {/* TAB 3: COMPARE & PLAN */}
         {activeTab === 'compare' && (
           <div className="space-y-8">
-            <div>
-              <h1 className="text-3xl font-extrabold text-stone-900">Compare</h1>
-              <p className="text-stone-600 text-sm mt-1">Compare opportunities and choose what to pursue.</p>
-            </div>
+            <PageHeader
+              title="Compare & Plan"
+              description="Your saved opportunities, and the ones you selected to compare. Track one to get a planning checklist."
+              onHelp={() => setHelpTopic('compare')}
+            />
 
-            {/* Compare Side by Side section */}
-            <div className="space-y-4">
-              <h3 className="font-bold text-stone-900 text-lg">
-                Compare side by side <span className="text-stone-500 font-medium">({comparedOpportunities.length})</span>
-              </h3>
+            {/* Selected for comparison: side-by-side table (C01/C02) */}
+            <section className="space-y-4" aria-labelledby="compare-heading">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <h2 id="compare-heading" className="font-bold text-stone-900 text-lg">
+                  Selected for comparison <span className="text-stone-500 font-medium">({comparedOpportunities.length} of {MAX_COMPARE})</span>
+                </h2>
+                <p className="text-xs text-stone-500">Compare up to {MAX_COMPARE} at a time. Removing one keeps it in Saved.</p>
+              </div>
               {comparedOpportunities.length === 0 ? (
                 <div className="bg-white p-6 rounded-2xl border border-dashed border-stone-300 text-center space-y-3">
-                  <p className="text-sm text-stone-600">Nothing to compare yet. Add opportunities from the saved queue below, or browse Explore.</p>
-                  <button
-                    type="button"
-                    onClick={browseAllInExplore}
-                    className="inline-flex items-center gap-1.5 text-sm font-semibold text-[#4b583f] hover:bg-[#f4f6f0] px-3 py-2 rounded-lg"
-                  >
-                    Browse Explore
-                    <ArrowRightIcon className="w-4 h-4" />
-                  </button>
+                  <p className="text-sm font-medium text-stone-800">Nothing selected for comparison yet.</p>
+                  <p className="text-sm text-stone-600">
+                    Choose up to {MAX_COMPARE} opportunities to see them side by side, with amounts, deadlines and requirements lined up.
+                    {queuedOpportunities.length > 0
+                      ? ' Pick from your saved opportunities below with “Select for comparison”.'
+                      : ' Select “Compare” on any card in Explore or My Radar.'}
+                  </p>
+                  {queuedOpportunities.length >= 2 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const picks = queuedOpportunities.slice(0, MAX_COMPARE);
+                        picks.forEach((o) => dispatch({ type: 'compare/add', id: o.id }));
+                        showToast(`Selected ${picks.length} saved opportunities for comparison.`, 'success', [
+                          { label: 'Undo', onClick: () => picks.forEach((o) => dispatch({ type: 'compare/remove', id: o.id })) },
+                        ]);
+                      }}
+                      className="bg-[#4b583f] hover:bg-[#3d4833] text-white text-sm font-medium px-4 py-2 rounded-lg"
+                    >
+                      Compare my first {Math.min(MAX_COMPARE, queuedOpportunities.length)} saved
+                    </button>
+                  )}
+                  <div>
+                    <button
+                      type="button"
+                      onClick={browseAllInExplore}
+                      className="inline-flex items-center gap-1.5 text-sm font-semibold text-[#4b583f] hover:bg-[#f4f6f0] px-3 py-2 rounded-lg"
+                    >
+                      Browse Explore
+                      <ArrowRightIcon className="w-4 h-4" />
+                    </button>
+                  </div>
                 </div>
               ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                  {comparedOpportunities.map((item) => (
-                    <div key={item.id} className="bg-white p-6 rounded-2xl border-2 border-[#4b583f]/40 shadow-sm space-y-4 flex flex-col">
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="space-y-2">
-                          <CategoryBadge category={item.category} />
-                          <h4 className="font-bold text-stone-900 text-xl">{item.title}</h4>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => removeFromComparison(item)}
-                          aria-label={`Remove ${item.title} from comparison`}
-                          className="shrink-0 inline-flex items-center gap-1 text-xs font-medium text-stone-500 hover:text-stone-800 hover:bg-stone-100 px-2 py-1 rounded-md"
-                        >
-                          <CloseIcon className="w-3.5 h-3.5" />
-                          Remove
-                        </button>
-                      </div>
-                      <div className="text-sm space-y-1 text-stone-600 border-t border-b border-stone-100 py-3">
-                        <p className="text-xs text-stone-400 uppercase font-semibold">Demo value</p>
-                        <p className="text-stone-900 font-bold text-lg">{item.value}</p>
-                        <p className="text-xs text-stone-400 uppercase font-semibold mt-2">Demo deadline</p>
-                        <p className="text-stone-900 font-medium">{item.deadline}</p>
-                      </div>
-                      <p className="text-xs text-stone-600 flex-1">{item.description}</p>
-                      <button
-                        type="button"
-                        onClick={() => pursueOpportunity(item)}
-                        className="w-full bg-[#4b583f] hover:bg-[#3d4833] active:bg-[#323b2a] text-white py-2.5 rounded-lg font-medium text-sm transition"
-                      >
-                        Pursue
-                      </button>
-                    </div>
-                  ))}
-                </div>
+                <>
+                  {comparedOpportunities.length === 1 && (
+                    <p className="text-sm text-stone-700 bg-[#f4f6f0] border border-[#4b583f]/25 rounded-xl px-4 py-3">
+                      Add at least one more opportunity to compare side by side. Use “Add an opportunity” in the table, or
+                      “Select for comparison” on a saved item below.
+                    </p>
+                  )}
+                  <CompareTable
+                    items={comparedOpportunities}
+                    matchById={matchById}
+                    profileStarted={profileStarted}
+                    maxCompare={MAX_COMPARE}
+                    candidates={[
+                      ...queuedOpportunities.filter((o) => !compareIds.includes(o.id)).map((o) => ({ id: o.id, title: o.title, saved: true })),
+                      ...OPPORTUNITIES.filter((o) => !queueIds.includes(o.id)).map((o) => ({ id: o.id, title: o.title, saved: false })),
+                    ]}
+                    trackingById={Object.fromEntries(
+                      activePursuits.map((p) => {
+                        const done = p.steps.filter((st) => st.checked).length;
+                        return [p.id, { done, total: p.steps.length, complete: done === p.steps.length }];
+                      })
+                    )}
+                    onView={openDetails}
+                    onRemove={deselectComparison}
+                    onReplace={replaceInComparison}
+                    onAdd={addToComparisonById}
+                    onTrack={trackOpportunity}
+                  />
+                </>
               )}
-            </div>
+            </section>
 
-            {/* Saved Queue */}
-            <div className="space-y-4">
-              <h3 className="font-bold text-stone-900 text-lg">Saved queue ({queuedOpportunities.length})</h3>
+            {/* Saved */}
+            <section className="space-y-4" aria-labelledby="saved-heading">
+              <h2 id="saved-heading" className="font-bold text-stone-900 text-lg">
+                Saved <span className="text-stone-500 font-medium">({queuedOpportunities.length})</span>
+              </h2>
               {queuedOpportunities.length === 0 ? (
                 <div className="bg-white p-6 rounded-2xl border border-dashed border-stone-300 text-center space-y-3">
-                  <p className="text-sm text-stone-600">Your saved queue is empty. Save opportunities from Explore or My Radar to review them here.</p>
+                  <p className="text-sm text-stone-600">Nothing saved yet. Select “Save” on any opportunity in Explore or My Radar.</p>
                   <button
                     type="button"
                     onClick={browseAllInExplore}
@@ -1185,185 +1095,177 @@ export default function App() {
                   </button>
                 </div>
               ) : (
-                <div className="space-y-3">
+                <ul className="space-y-3">
                   {queuedOpportunities.map((item) => {
                     const isCompared = compareIds.includes(item.id);
                     return (
-                      <div key={item.id} className="bg-white p-5 rounded-2xl border border-stone-200 shadow-sm flex flex-col sm:flex-row sm:justify-between sm:items-center gap-3">
-                        <div>
-                          <h4 className="font-bold text-stone-900">{item.title}</h4>
-                          <p className="text-xs text-stone-500 mt-0.5">{isCompared ? 'In comparison' : 'Saved for later'}</p>
+                      <li key={item.id} className="bg-white p-5 rounded-2xl border border-stone-200 shadow-sm flex flex-col lg:flex-row lg:justify-between lg:items-center gap-3">
+                        <div className="min-w-0 space-y-1">
+                          <button type="button" onClick={() => openDetails(item)} className="font-bold text-stone-900 text-left hover:underline">
+                            {item.title}
+                          </button>
+                          <p className="text-xs text-stone-600">
+                            {formatAmount(item.amount)} · {deadlineInfo(item.deadline).label}
+                          </p>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-semibold text-stone-600">
+                              {isCompared ? 'Saved · Selected for comparison' : 'Saved'}
+                            </span>
+                            {profileStarted && <MatchBadge match={matchById[item.id]} />}
+                          </div>
                         </div>
-                        <div className="flex flex-wrap items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
                           <button
                             type="button"
-                            onClick={() => (isCompared ? removeFromComparison(item) : addToComparison(item))}
-                            aria-label={isCompared ? `Comparing ${item.title}. Remove from comparison` : `Add ${item.title} to comparison`}
+                            onClick={() => toggleCompare(item)}
+                            aria-pressed={isCompared}
                             className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium border transition ${isCompared ? 'bg-[#f4f6f0] border-[#4b583f]/40 text-[#4b583f] hover:bg-[#e9eee2]' : 'border-stone-300 text-stone-700 hover:bg-stone-100 active:bg-stone-200'}`}
                           >
                             {isCompared ? <CheckIcon className="w-4 h-4" /> : <PlusIcon className="w-4 h-4" />}
-                            {isCompared ? 'Comparing' : 'Compare'}
+                            {isCompared ? 'Selected for comparison' : 'Select for comparison'}
                           </button>
                           <button
                             type="button"
-                            onClick={() => pursueOpportunity(item)}
-                            className="border border-[#4b583f] text-[#4b583f] hover:bg-[#4b583f] hover:text-white active:bg-[#3d4833] px-5 py-2 rounded-lg text-sm font-semibold transition"
+                            onClick={() => trackOpportunity(item)}
+                            className="border border-[#4b583f] text-[#4b583f] hover:bg-[#4b583f] hover:text-white px-4 py-2 rounded-lg text-sm font-semibold transition"
                           >
-                            Pursue
+                            {activePursuits.some((p) => p.id === item.id) ? 'Open in Tracking' : 'Track'}
                           </button>
                           <button
                             type="button"
-                            onClick={() => removeFromQueue(item)}
-                            aria-label={`Remove ${item.title} from queue`}
+                            onClick={() => removeSaved(item)}
+                            aria-label={`Remove ${item.title} from Saved`}
                             className="inline-flex items-center gap-1 text-xs font-medium text-stone-500 hover:text-stone-800 hover:bg-stone-100 px-2.5 py-2 rounded-lg"
                           >
                             <CloseIcon className="w-3.5 h-3.5" />
                             Remove
                           </button>
                         </div>
-                      </div>
+                      </li>
                     );
                   })}
-                </div>
+                </ul>
               )}
-            </div>
+            </section>
           </div>
         )}
 
-        {/* TAB 4: ACTIVE PURSUITS */}
-        {activeTab === 'active' && (
+        {/* TAB 4: TRACKING */}
+        {activeTab === 'tracking' && (
           <div className="space-y-8">
-            <div>
-              <h1 className="text-3xl font-extrabold text-stone-900">Active Pursuits</h1>
-              <p className="text-stone-600 text-sm mt-1">Track your next steps for each opportunity.</p>
-            </div>
+            <PageHeader
+              title="Tracking"
+              description="Your planning workspace. Each tracked opportunity has its own checklist; applications are submitted on the provider’s site."
+              onHelp={() => setHelpTopic('tracking')}
+            />
 
-            {/* In Progress / Not Started Pursuits */}
-            <div className="space-y-4">
-              {inProgressPursuits.length === 0 ? (
-                <div className="bg-white p-6 rounded-2xl border border-dashed border-stone-300 text-center space-y-2">
-                  <p className="text-sm font-medium text-stone-700">No active pursuits right now.</p>
-                  <p className="text-xs text-stone-500">All current pursuits are completed below, or you can start pursuing new ones from your queue.</p>
+            {activePursuits.length === 0 ? (
+              <div className="bg-white p-8 rounded-2xl border border-dashed border-stone-300 text-center space-y-3">
+                <p className="text-base font-semibold text-stone-900">You are not tracking anything yet.</p>
+                <p className="text-sm text-stone-600 max-w-lg mx-auto">
+                  When you have chosen an opportunity, select “Track this opportunity” in its details or in Compare & Plan. You
+                  will get a planning checklist based on the provider’s published steps.
+                </p>
+                <div className="flex flex-wrap justify-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => navigateTo('compare')}
+                    className="bg-[#4b583f] hover:bg-[#3d4833] text-white text-sm font-semibold px-4 py-2.5 rounded-lg"
+                  >
+                    Go to Compare & Plan
+                  </button>
+                  <button
+                    type="button"
+                    onClick={browseAllInExplore}
+                    className="border border-stone-300 hover:bg-stone-100 text-stone-800 text-sm font-semibold px-4 py-2.5 rounded-lg"
+                  >
+                    Browse Explore
+                  </button>
                 </div>
-              ) : (
-                inProgressPursuits.map(renderPursuitCard)
-              )}
-            </div>
-
-            {/* Completed Pursuits Section */}
-            <div className="space-y-4 pt-4 border-t border-stone-200">
-              <div className="flex items-center justify-between">
-                <h2 className="font-bold text-stone-900 text-lg">
-                  Completed <span className="text-stone-500 font-medium">({completedPursuits.length})</span>
-                </h2>
               </div>
-              {completedPursuits.length === 0 ? (
-                <div className="bg-white p-5 rounded-2xl border border-dashed border-stone-300 text-center">
-                  <p className="text-sm text-stone-500">No completed pursuits yet. Finish all steps on an active pursuit to move it here.</p>
-                </div>
-              ) : (
-                <div className="space-y-4">
-                  {completedPursuits.map(renderPursuitCard)}
-                </div>
-              )}
-            </div>
+            ) : (
+              <>
+                <p className="text-sm text-stone-600" aria-live="polite">
+                  {inProgressPursuits.length} in progress · {completedPursuits.length} planning{' '}
+                  {completedPursuits.length === 1 ? 'checklist' : 'checklists'} complete
+                </p>
+                {inProgressPursuits.length > 0 && (
+                <section className="space-y-4" aria-labelledby="in-progress-heading">
+                  <h2 id="in-progress-heading" className="font-bold text-stone-900 text-lg">
+                    In progress <span className="text-stone-500 font-medium">({inProgressPursuits.length})</span>
+                  </h2>
+                  {inProgressPursuits.map((pursuit) => (
+                      <PursuitCard
+                        key={pursuit.id}
+                        pursuit={pursuit}
+                        opportunity={findOpportunity(pursuit.id)}
+                        onToggleStep={handleStepToggle}
+                        onToggleExpand={toggleExpand}
+                        onStop={stopTracking}
+                        onView={openDetails}
+                      />
+                    ))}
+                </section>
+                )}
+                {completedPursuits.length > 0 && (
+                  <section className="space-y-4 pt-2" aria-labelledby="complete-heading">
+                    <h2 id="complete-heading" className="font-bold text-stone-900 text-lg">
+                      Planning checklist complete <span className="text-stone-500 font-medium">({completedPursuits.length})</span>
+                    </h2>
+                    {completedPursuits.map((pursuit) => (
+                      <PursuitCard
+                        key={pursuit.id}
+                        pursuit={pursuit}
+                        opportunity={findOpportunity(pursuit.id)}
+                        onToggleStep={handleStepToggle}
+                        onToggleExpand={toggleExpand}
+                        onStop={stopTracking}
+                        onView={openDetails}
+                      />
+                    ))}
+                  </section>
+                )}
+              </>
+            )}
           </div>
         )}
       </main>
 
-      {/* VIEW DETAILS POP-UP MODAL */}
+      {/* OPPORTUNITY DETAILS DIALOG */}
       {selectedOpportunity && (
         <div
-          className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4 backdrop-blur-sm animate-fadeIn"
+          className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4 backdrop-blur-sm"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setSelectedOpportunity(null);
+            if (e.target === e.currentTarget) closeDetails();
           }}
         >
           <div
+            ref={detailsDialogRef}
             role="dialog"
             aria-modal="true"
             aria-labelledby="opportunity-modal-title"
-            className="bg-white max-w-lg w-full max-h-[calc(100vh-2rem)] overflow-y-auto rounded-3xl p-6 shadow-2xl relative space-y-6 border border-stone-200"
+            className="bg-white max-w-2xl w-full max-h-[calc(100vh-2rem)] overflow-y-auto rounded-3xl p-6 shadow-2xl border border-stone-200"
           >
-            {/* Top modal handle indicator & Close button */}
-            <div className="w-12 h-1.5 bg-stone-300 rounded-full mx-auto mb-2" aria-hidden="true"></div>
-            <div className="flex justify-between items-start gap-4">
-              <div>
-                <h2 id="opportunity-modal-title" className="text-2xl font-extrabold text-stone-900">{selectedOpportunity.title}</h2>
-                <p className="text-xs font-bold text-stone-500 uppercase tracking-wider mt-1">
-                  {selectedOpportunity.category} · GRANT
-                </p>
-              </div>
-              <button
-                ref={modalCloseRef}
-                type="button"
-                onClick={() => setSelectedOpportunity(null)}
-                aria-label="Close details"
-                title="Close (Esc)"
-                className="shrink-0 w-9 h-9 rounded-full bg-stone-100 hover:bg-stone-200 active:bg-stone-300 flex items-center justify-center text-stone-700 transition"
-              >
-                <CloseIcon className="w-4 h-4" />
-              </button>
-            </div>
-
-            {/* Value & Deadline Grid */}
-            <div className="grid grid-cols-2 gap-4 py-3 border-t border-b border-stone-100 text-sm">
-              <div>
-                <span className="text-xs text-stone-400 block uppercase font-medium">Demo value</span>
-                <span className="text-lg font-bold text-stone-900">{selectedOpportunity.value}</span>
-              </div>
-              <div>
-                <span className="text-xs text-stone-400 block uppercase font-medium">Demo deadline</span>
-                <span className="text-lg font-bold text-stone-900">{selectedOpportunity.deadline}</span>
-              </div>
-            </div>
-
-            {/* Description Section */}
-            <div className="space-y-2">
-              <h3 className="font-bold text-stone-900 text-base">Description</h3>
-              <p className="text-sm text-stone-600 leading-relaxed">{selectedOpportunity.description}</p>
-            </div>
-
-            {/* Eligibility Section */}
-            <div className="space-y-2">
-              <h3 className="font-bold text-stone-900 text-base">Eligibility</h3>
-              <ul className="list-disc list-inside text-sm text-stone-600 space-y-1">
-                {selectedOpportunity.eligibility.map((rule, idx) => (
-                  <li key={idx}>{rule}</li>
-                ))}
-              </ul>
-            </div>
-
-            {/* Save to Queue Button */}
-            <div className="space-y-2">
-              <button
-                type="button"
-                onClick={() => saveToQueue(selectedOpportunity)}
-                className="w-full inline-flex items-center justify-center gap-2 bg-[#4b583f] hover:bg-[#3d4833] active:bg-[#323b2a] text-white py-3.5 rounded-xl font-semibold shadow-md transition text-center"
-              >
-                {queueIds.includes(selectedOpportunity.id) ? (
-                  <>
-                    <CheckIcon className="w-4 h-4" />
-                    Saved in queue: view queue
-                  </>
-                ) : (
-                  <>
-                    <PlusIcon className="w-4 h-4" />
-                    Save to Queue
-                  </>
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => setSelectedOpportunity(null)}
-                className="w-full text-sm font-medium text-stone-600 hover:text-stone-900 hover:bg-stone-100 py-2.5 rounded-xl"
-              >
-                Back to {TAB_LABELS[activeTab]}
-              </button>
-            </div>
+            <OpportunityDetails
+              item={selectedOpportunity}
+              match={matchById[selectedOpportunity.id]}
+              profileStarted={profileStarted}
+              isSaved={queueIds.includes(selectedOpportunity.id)}
+              isCompared={compareIds.includes(selectedOpportunity.id)}
+              isTracked={activePursuits.some((p) => p.id === selectedOpportunity.id)}
+              closeRef={modalCloseRef}
+              backLabel={`Back to ${TAB_LABELS[activeTab]}`}
+              onClose={closeDetails}
+              onToggleSave={toggleSave}
+              onToggleCompare={toggleCompare}
+              onTrack={trackOpportunity}
+              onAnswerQuestions={openProfileEditor}
+            />
           </div>
         </div>
       )}
+
+      {helpTopic && <HelpDialog initialTopic={helpTopic} onClose={() => setHelpTopic(null)} />}
 
       <Toast toast={toast} onDismiss={dismissToast} />
     </div>

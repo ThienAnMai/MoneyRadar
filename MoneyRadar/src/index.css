@@ -11,8 +11,17 @@ button:disabled {
   cursor: not-allowed;
 }
 
-/* Consistent, visible keyboard focus in the Money Radar green. */
-:where(a, button, input, select, textarea, [tabindex]):focus-visible {
+/* Consistent, visible keyboard focus in the Money Radar green.
+   DP6: plain selectors (not :where) so Tailwind's base styles cannot reset
+   the outline color to the text color, which made focus invisible on
+   white-text buttons (found in the Stage E keyboard walkthrough). */
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+summary:focus-visible,
+[tabindex]:focus-visible {
   outline: 2px solid #4b583f;
   outline-offset: 2px;
 }
