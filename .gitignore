@@ -1,0 +1,26 @@
+# Root .gitignore (added for DP6). The React/Vite app has its own
+# MoneyRadar/.gitignore; this file covers the outer repository folder.
+# Note: files that are already tracked (for example the root node_modules/)
+# stay tracked until they are removed from the index with Git.
+
+# Dependencies and build output
+node_modules/
+dist/
+dist-ssr/
+coverage/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Local environment and editor files
+*.local
+.env
+.env.*
+.DS_Store
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# Private peer-evaluation report (keep local; contains reviewer details)
+Team_08.pdf
