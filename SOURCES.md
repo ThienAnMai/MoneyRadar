@@ -4,9 +4,11 @@
 
 [MoneyRadar](https://github.com/ThienAnMai/MoneyRadar)
 
+Live demo (Vercel): <https://money-radar-ruby.vercel.app/>
+
 ## External software dependencies
 
-Money Radar is a client-side React application. Icons are inline SVG components in the repository, and the logo is a repository image. No CDN, font service or external API is used at runtime. Versions below are the exact versions installed from `MoneyRadar/package-lock.json` (checked with `npm ls` on Dec 4, 2026).
+Money Radar is a client-side React application. Icons are inline SVG components in the repository, and the logo is a repository image. No CDN, font service or external API is used at runtime.
 
 ### Runtime dependencies (shipped to the browser)
 
@@ -30,7 +32,14 @@ Money Radar is a client-side React application. Icons are inline SVG components 
 
 Transitive packages are pinned by the lockfile. Install [Node.js](https://nodejs.org/en/download/) 22.12 or newer (npm is included), then run `npm install` inside `MoneyRadar/`.
 
-Note: the repository root also contains a `package.json`, a `package-lock.json` and a committed `node_modules/` folder from early in the project. The application does not use them; the root `.gitignore` added in DP6 prevents new root `node_modules` files from being tracked.
+
+### Hosting / deployment service
+
+| Service | Official site | Role |
+| --- | --- | --- |
+| Vercel | [vercel.com](https://vercel.com/) | Hosts the live demo at <https://money-radar-ruby.vercel.app/> |
+
+Vercel is an external hosting service, not a runtime code dependency: the app is a static build (`npm run build` in `MoneyRadar/`) served as hash-routed pages, so no server rewrite rules are needed. There is no `vercel.json` in this repository, so project/build settings live in the Vercel dashboard / GitHub integration rather than in code. No analytics, font service, CDN at runtime, or API keys are used.
 
 ---
 
